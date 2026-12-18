@@ -1,0 +1,10 @@
+{
+  "name": "paseo-session-logger",
+  "id": "paseo-session-logger",
+  "version": "1.0.0",
+  "description": "Logs Paseo sessions for auditing and review",
+  "entryPoint": "dist/index.js",
+  "requirements": {
+    "paseo": "^0.8.0"
+  }
+}
