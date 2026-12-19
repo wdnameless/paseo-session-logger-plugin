@@ -1,0 +1,4 @@
+node_modules/
+dist/
+test-session-logs*/
+session-logs/
