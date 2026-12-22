@@ -1,7 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SessionLoggerSettings } from "./client/session-logger-settings.js";
 import { SessionLoggerSidebarToggle } from "./client/session-logger-sidebar-toggle.js";
-import { SessionStatusIndicator } from "./client/session-status-indicator.js";
 import { WorkspaceLogBadge } from "./client/workspace-log-badge.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -52,15 +51,6 @@ export default function contribute(client: PluginClientContext) {
         title: "Session Logger",
         icon: "ScrollText",
         Component: WorkspaceLogBadge,
-      }),
-    );
-  }
-
-  if (typeof client.addChatFooterItem === "function") {
-    cleanups.push(
-      client.addChatFooterItem({
-        id: "session-logger-status",
-        Component: SessionStatusIndicator,
       }),
     );
   }
