@@ -82,6 +82,7 @@ describe("SessionLogger", () => {
     const files = await fs.readdir(testLogDir);
     const logFiles = files.filter((f) => f.startsWith("session-"));
     expect(logFiles.length).toBeLessThanOrEqual(2);
+    expect(logger.getStatus().savedCount).toBe(logFiles.length);
   });
 
   it("should sanitize session ids used in file names", async () => {
@@ -92,5 +93,54 @@ describe("SessionLogger", () => {
     expect(files.some((f) => f.includes(".."))).toBe(false);
     expect(files.some((f) => f.includes("/"))).toBe(false);
     expect(files.some((f) => f.startsWith("session-______escape-"))).toBe(true);
+  });
+
+  it("reports saved sessions, workspaces, and per-session state in status", async () => {
+    const logger = new SessionLogger();
+    await logger.activate();
+
+    await logger.onSessionEnd({ id: "agent-a", workspaceId: "ws-1", event: "agent.close" });
+    await new Promise((r) => setTimeout(r, 5));
+    await logger.onSessionEnd({ id: "agent-b", workspaceId: "ws-2", event: "agent.archive" });
+
+    const status = logger.getStatus("agent-a");
+    expect(status.savedCount).toBe(2);
+    expect(status.savedByWorkspace).toEqual({ "ws-1": 1, "ws-2": 1 });
+    expect(status.lastSavedAt).not.toBeNull();
+    expect(status.session).toMatchObject({
+      agentId: "agent-a",
+      saved: true,
+    });
+    expect(status.session?.file).toContain("session-agent-a-");
+
+    const unknown = logger.getStatus("agent-missing");
+    expect(unknown.session).toEqual({
+      agentId: "agent-missing",
+      saved: false,
+      savedAt: null,
+      file: null,
+    });
+  });
+
+  it("rescans the new folder after useLogDir", async () => {
+    const first = new SessionLogger();
+    await first.activate();
+    await first.onSessionEnd({ id: "stored-agent", workspaceId: "ws-1" });
+
+    const otherDir = path.join(process.cwd(), "test-session-logs-moved");
+    await fs.rm(otherDir, { recursive: true, force: true });
+    try {
+      const logger = new SessionLogger({ logDir: otherDir });
+      await logger.activate();
+      expect(logger.getStatus().savedCount).toBe(0);
+
+      await logger.useLogDir(testLogDir);
+      const status = logger.getStatus("stored-agent");
+      expect(status.logDir).toBe(testLogDir);
+      expect(status.savedCount).toBe(1);
+      expect(status.session?.saved).toBe(true);
+    } finally {
+      await fs.rm(otherDir, { recursive: true, force: true });
+    }
   });
 });

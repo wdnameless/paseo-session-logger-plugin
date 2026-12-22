@@ -3,47 +3,74 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
+import {
+  getLoggerStatus,
+  resetLoggerLogDir,
+  setLoggerLogDir,
+} from "../shared/session-logger.js";
+import { configFilePath } from "./config-store.js";
 
 type HookHandler = (payload: any, context: any) => Promise<void> | void;
+type RpcHandler = (input: any, context: any) => Promise<any> | any;
+interface ContractLike {
+  name: string;
+}
+
+function createFakeServer() {
+  const hooks = new Map<string, HookHandler>();
+  const rpcs = new Map<string, RpcHandler>();
+  const removed: string[] = [];
+  const server = {
+    addHook: (name: string, handler: HookHandler) => {
+      hooks.set(name, handler);
+      return () => {
+        removed.push(name);
+      };
+    },
+    handle: (contract: ContractLike, handler: RpcHandler) => {
+      rpcs.set(contract.name, handler);
+    },
+  } as unknown as PluginServerContext;
+  return { server, hooks, rpcs, removed };
+}
+
+async function callRpc(rpcs: Map<string, RpcHandler>, contract: ContractLike, input: unknown) {
+  const handler = rpcs.get(contract.name);
+  if (!handler) throw new Error(`Missing RPC handler: ${contract.name}`);
+  return handler(input, { paseo: {} });
+}
+
+const testRoot = path.join(process.cwd(), "test-plugin-home");
+const hookLogDir = path.join(process.cwd(), "test-session-logs-contribute");
 
 describe("paseo-session-logger server entry", () => {
-  const testLogDir = path.join(process.cwd(), "test-session-logs-contribute");
   const originalLogDir = process.env.PASEO_LOG_DIR;
+  const originalHome = process.env.PASEO_HOME;
 
   beforeEach(async () => {
-    process.env.PASEO_LOG_DIR = testLogDir;
-    await fs.rm(testLogDir, { recursive: true, force: true });
+    await fs.rm(testRoot, { recursive: true, force: true });
+    await fs.rm(hookLogDir, { recursive: true, force: true });
   });
 
   afterEach(async () => {
-    if (originalLogDir === undefined) {
-      delete process.env.PASEO_LOG_DIR;
-    } else {
-      process.env.PASEO_LOG_DIR = originalLogDir;
-    }
-    await fs.rm(testLogDir, { recursive: true, force: true });
+    if (originalLogDir === undefined) delete process.env.PASEO_LOG_DIR;
+    else process.env.PASEO_LOG_DIR = originalLogDir;
+    if (originalHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = originalHome;
+    await fs.rm(testRoot, { recursive: true, force: true });
+    await fs.rm(hookLogDir, { recursive: true, force: true });
   });
 
-  function createFakeServer() {
-    const hooks = new Map<string, HookHandler>();
-    const removed: string[] = [];
-    const server = {
-      addHook: (name: string, handler: HookHandler) => {
-        hooks.set(name, handler);
-        return () => {
-          removed.push(name);
-        };
-      },
-    } as unknown as PluginServerContext;
-    return { server, hooks, removed };
-  }
-
-  it("registers agent lifecycle hooks and logs a record when an agent closes", async () => {
-    const { server, hooks, removed } = createFakeServer();
+  it("registers hooks and RPCs, and logs a record when an agent closes", async () => {
+    process.env.PASEO_LOG_DIR = hookLogDir;
+    const { server, hooks, rpcs, removed } = createFakeServer();
     const dispose = contribute(server);
 
     expect(hooks.has("agent.close.after")).toBe(true);
     expect(hooks.has("agent.archive.after")).toBe(true);
+    expect(rpcs.has("logger.status")).toBe(true);
+    expect(rpcs.has("logger.set-log-dir")).toBe(true);
+    expect(rpcs.has("logger.reset-log-dir")).toBe(true);
 
     const agent = {
       id: "agent-123",
@@ -58,37 +85,141 @@ describe("paseo-session-logger server entry", () => {
 
     await hooks.get("agent.close.after")?.({ agent }, {});
 
-    const files = await fs.readdir(testLogDir);
+    const files = await fs.readdir(hookLogDir);
     const logFile = files.find((f) => f.startsWith("session-agent-123-"));
     expect(logFile).toBeDefined();
 
-    const parsed = JSON.parse(await fs.readFile(path.join(testLogDir, logFile!), "utf-8"));
+    const parsed = JSON.parse(await fs.readFile(path.join(hookLogDir, logFile!), "utf-8"));
     expect(parsed.id).toBe("agent-123");
     expect(parsed.event).toBe("agent.close");
     expect(parsed.provider).toBe("opencode");
     expect(typeof parsed.recordedAt).toBe("string");
+
+    const status = await callRpc(rpcs, getLoggerStatus, { agentId: "agent-123" });
+    expect(status.savedCount).toBe(1);
+    expect(status.savedByWorkspace).toEqual({ "ws-1": 1 });
+    expect(status.session).toMatchObject({ agentId: "agent-123", saved: true });
 
     await dispose();
     expect(removed).toEqual(["agent.close.after", "agent.archive.after"]);
   });
 
   it("logs an archive record with the archive timestamp", async () => {
+    process.env.PASEO_LOG_DIR = hookLogDir;
     const { server, hooks } = createFakeServer();
     const dispose = contribute(server);
 
     await hooks.get("agent.archive.after")?.({
-      agent: { id: "agent-456", workspaceId: null, parentAgentId: null, provider: "codex", cwd: "/work", title: null, background: false, metadata: {} },
+      agent: {
+        id: "agent-456",
+        workspaceId: null,
+        parentAgentId: null,
+        provider: "codex",
+        cwd: "/work",
+        title: null,
+        background: false,
+        metadata: {},
+      },
       archivedAt: "2026-12-19T00:00:00.000Z",
     }, {});
 
-    const files = await fs.readdir(testLogDir);
+    const files = await fs.readdir(hookLogDir);
     const logFile = files.find((f) => f.startsWith("session-agent-456-"));
     expect(logFile).toBeDefined();
 
-    const parsed = JSON.parse(await fs.readFile(path.join(testLogDir, logFile!), "utf-8"));
+    const parsed = JSON.parse(await fs.readFile(path.join(hookLogDir, logFile!), "utf-8"));
     expect(parsed.event).toBe("agent.archive");
     expect(parsed.archivedAt).toBe("2026-12-19T00:00:00.000Z");
 
     await dispose();
+  });
+
+  it("reports default status and updates the log folder over RPC", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const { server, hooks, rpcs } = createFakeServer();
+    const dispose = contribute(server);
+
+    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
+    const initial = await callRpc(rpcs, getLoggerStatus, {});
+    expect(initial.logDir).toBe(defaultDir);
+    expect(initial.configuredLogDir).toBe("");
+    expect(initial.defaultLogDir).toBe(defaultDir);
+    expect(initial.enabled).toBe(true);
+
+    const customDir = path.join(testRoot, "custom-logs");
+    const updated = await callRpc(rpcs, setLoggerLogDir, { logDir: customDir });
+    expect(updated.logDir).toBe(customDir);
+    expect(updated.configuredLogDir).toBe(customDir);
+    expect((await fs.stat(customDir)).isDirectory()).toBe(true);
+
+    const savedConfig = JSON.parse(await fs.readFile(configFilePath(), "utf-8"));
+    expect(savedConfig).toEqual({ logDir: customDir });
+
+    await hooks.get("agent.close.after")?.({
+      agent: {
+        id: "agent-777",
+        workspaceId: "ws-9",
+        parentAgentId: null,
+        provider: "opencode",
+        cwd: "C:/work",
+        title: "Custom folder agent",
+        background: false,
+        metadata: {},
+      },
+    }, {});
+    const customFiles = await fs.readdir(customDir);
+    expect(customFiles.some((f) => f.startsWith("session-agent-777-"))).toBe(true);
+    expect(await fs.readdir(defaultDir).catch(() => [])).toEqual([]);
+
+    const withAgent = await callRpc(rpcs, getLoggerStatus, { agentId: "agent-777" });
+    expect(withAgent.session?.saved).toBe(true);
+    expect(withAgent.savedCount).toBe(1);
+
+    const reset = await callRpc(rpcs, resetLoggerLogDir, {});
+    expect(reset.logDir).toBe(defaultDir);
+    expect(reset.configuredLogDir).toBe("");
+    expect(reset.savedCount).toBe(0);
+    await expect(fs.stat(configFilePath())).rejects.toThrow();
+
+    await dispose();
+  });
+
+  it("rejects relative paths and keeps the stored folder unchanged", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const { server, rpcs } = createFakeServer();
+    const dispose = contribute(server);
+
+    const customDir = path.join(testRoot, "valid-logs");
+    await callRpc(rpcs, setLoggerLogDir, { logDir: customDir });
+
+    await expect(
+      callRpc(rpcs, setLoggerLogDir, { logDir: "relative/logs" }),
+    ).rejects.toThrow(/absolute/i);
+
+    const status = await callRpc(rpcs, getLoggerStatus, {});
+    expect(status.logDir).toBe(customDir);
+    expect(status.configuredLogDir).toBe(customDir);
+
+    await dispose();
+  });
+
+  it("persists the log folder across plugin reloads", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const customDir = path.join(testRoot, "persisted-logs");
+
+    const first = createFakeServer();
+    const disposeFirst = contribute(first.server);
+    await callRpc(first.rpcs, setLoggerLogDir, { logDir: customDir });
+    await disposeFirst();
+
+    const second = createFakeServer();
+    const disposeSecond = contribute(second.server);
+    const status = await callRpc(second.rpcs, getLoggerStatus, {});
+    expect(status.logDir).toBe(customDir);
+    expect(status.configuredLogDir).toBe(customDir);
+    await disposeSecond();
   });
 });
