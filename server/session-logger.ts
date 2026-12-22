@@ -54,6 +54,7 @@ export class SessionLogger {
   private rotateLogs: boolean;
   private maxLogFiles: number;
   private records: SessionLogRecord[] = [];
+  private writeQueues = new Map<string, Promise<void>>();
 
   constructor(config: PaseoSessionLoggerConfig = {}) {
     this.logDir = config.logDir ?? defaultLogDir();
@@ -92,6 +93,35 @@ export class SessionLogger {
     await fs.mkdir(this.logDir, { recursive: true });
     await this.refreshRecords();
     this.logger.info(`PaseoSessionLogger activated. Logging to ${this.logDir}`);
+  }
+
+  /**
+   * Records a lifecycle event into one JSON log per session. The file is
+   * created on the first event and updated in place on later events so logs
+   * appear as soon as sessions are created or complete turns.
+   */
+  public recordSessionEvent(
+    session: LoggedSession,
+    event: string,
+    details: Record<string, unknown> = {},
+  ): Promise<void> {
+    if (!this.enabled) {
+      this.logger.info(`Session ${session.id} event ${event} skipped (disabled)`);
+      return Promise.resolve();
+    }
+    const previous = this.writeQueues.get(session.id) ?? Promise.resolve();
+    const task = previous
+      .then(() => this.writeSessionEvent(session, event, details))
+      .catch((error) => {
+        this.logger.error(`Failed to log session ${session.id} (${event})`, error);
+      });
+    this.writeQueues.set(session.id, task);
+    void task.finally(() => {
+      if (this.writeQueues.get(session.id) === task) {
+        this.writeQueues.delete(session.id);
+      }
+    });
+    return task;
   }
 
   async onSessionEnd(session: LoggedSession): Promise<void> {
@@ -156,6 +186,63 @@ export class SessionLogger {
       savedByWorkspace,
       session,
     };
+  }
+
+  private async writeSessionEvent(
+    session: LoggedSession,
+    event: string,
+    details: Record<string, unknown>,
+  ): Promise<void> {
+    await fs.mkdir(this.logDir, { recursive: true });
+    const logFile = path.join(this.logDir, `session-${sanitizeFilePart(session.id)}.json`);
+    const at = new Date().toISOString();
+
+    let existing: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(logFile, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && !(error instanceof SyntaxError)) {
+        this.logger.error(`Failed to read existing session log ${logFile}`, error);
+      }
+    }
+
+    const events = Array.isArray(existing?.events) ? [...(existing.events as unknown[])] : [];
+    events.push({ type: event, at, ...details });
+    const firstSeenAt = typeof existing?.firstSeenAt === "string" ? existing.firstSeenAt : at;
+    const record: Record<string, unknown> = {
+      ...session,
+      id: session.id,
+      firstSeenAt,
+      updatedAt: at,
+      lastEvent: event,
+      event,
+      recordedAt: at,
+      events,
+    };
+    await fs.writeFile(logFile, `${JSON.stringify(record, null, 2)}\n`, "utf-8");
+    this.upsertRecord({
+      id: session.id,
+      workspaceId: typeof session.workspaceId === "string" ? session.workspaceId : null,
+      savedAt: at,
+      file: logFile,
+    });
+    this.logger.info(`Session ${session.id} event ${event} logged to ${logFile}`);
+    await this.rotateLogsIfNeeded();
+  }
+
+  private upsertRecord(record: SessionLogRecord): void {
+    const index = this.records.findIndex(
+      (existing) => existing.file === record.file || existing.id === record.id,
+    );
+    if (index >= 0) {
+      this.records[index] = record;
+    } else {
+      this.records.push(record);
+    }
   }
 
   private async refreshRecords(): Promise<void> {

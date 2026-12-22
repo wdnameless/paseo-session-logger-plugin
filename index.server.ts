@@ -5,7 +5,7 @@ import {
   saveConfig,
   type SessionLoggerConfigFile,
 } from "./server/config-store.js";
-import { resolveLogDir } from "./server/log-dir.js";
+import { resolveLogDir, isInsidePaseoAppDir } from "./server/log-dir.js";
 import { defaultLogDir, SessionLogger } from "./server/session-logger.js";
 import {
   getLoggerStatus,
@@ -22,7 +22,23 @@ export default function contribute(server: PluginServerContext) {
 
   const ready = (async () => {
     currentConfig = await loadConfig();
-    if (currentConfig.logDir) {
+    if (currentConfig.logDir && isInsidePaseoAppDir(currentConfig.logDir)) {
+      console.warn(
+        `[paseo-session-logger] ignoring log folder inside the Paseo app directory: ${currentConfig.logDir}`,
+      );
+      const next: SessionLoggerConfigFile = { ...currentConfig };
+      delete next.logDir;
+      try {
+        if (Object.keys(next).length === 0) {
+          await clearConfig();
+        } else {
+          await saveConfig(next);
+        }
+      } catch (error) {
+        console.error("[paseo-session-logger] failed to clear unsafe log folder", error);
+      }
+      currentConfig = next;
+    } else if (currentConfig.logDir) {
       configuredLogDir = currentConfig.logDir;
       await logger.useLogDir(currentConfig.logDir);
     }
@@ -78,26 +94,29 @@ export default function contribute(server: PluginServerContext) {
     return buildStatus();
   });
 
+  const removeCreateHook = server.addHook("agent.create.after", async ({ agent }) => {
+    await ready;
+    await logger.recordSessionEvent({ ...agent }, "agent.create");
+  });
+
+  const removeTurnHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
+    await ready;
+    await logger.recordSessionEvent({ ...agent }, "agent.turn", { turnId, outcome });
+  });
+
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
     await ready;
-    await logger.onSessionEnd({
-      ...agent,
-      event: "agent.close",
-      recordedAt: new Date().toISOString(),
-    });
+    await logger.recordSessionEvent({ ...agent }, "agent.close");
   });
 
   const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
     await ready;
-    await logger.onSessionEnd({
-      ...agent,
-      event: "agent.archive",
-      archivedAt,
-      recordedAt: new Date().toISOString(),
-    });
+    await logger.recordSessionEvent({ ...agent }, "agent.archive", { archivedAt });
   });
 
   return async () => {
+    removeCreateHook();
+    removeTurnHook();
     removeCloseHook();
     removeArchiveHook();
     await ready;

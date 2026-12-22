@@ -22,6 +22,18 @@ function toNativePath(input: string): string {
 }
 
 /**
+ * Paseo updates and reinstalls replace its application directory, removing
+ * anything stored inside it. Logs must live outside this directory.
+ */
+export function isInsidePaseoAppDir(dir: string): boolean {
+  const execPath = process.execPath;
+  if (!execPath) return false;
+  const appDir = path.dirname(execPath);
+  const relative = path.relative(appDir, path.resolve(dir));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
  * Validates a user-supplied log folder path on the daemon host, creates it when
  * missing, and verifies that the daemon can actually write into it.
  */
@@ -40,6 +52,12 @@ export async function resolveLogDir(input: string): Promise<string> {
   }
 
   const resolved = path.resolve(trimmed);
+  if (isInsidePaseoAppDir(resolved)) {
+    throw new Error(
+      `Log folder must be outside the Paseo app folder (${path.dirname(process.execPath)}): Paseo updates replace that folder.`,
+    );
+  }
+
   try {
     await fs.mkdir(resolved, { recursive: true });
     const stats = await fs.stat(resolved);
