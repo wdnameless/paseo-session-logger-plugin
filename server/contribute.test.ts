@@ -41,6 +41,30 @@ async function callRpc(rpcs: Map<string, RpcHandler>, contract: ContractLike, in
   return handler(input, { paseo: {} });
 }
 
+function fakePaseo(entriesByAgent: Record<string, unknown[]>) {
+  return {
+    agents: {
+      ref: (agentId: string) => ({
+        timeline: {
+          refetch: async () => ({ entries: entriesByAgent[agentId] ?? [] }),
+        },
+      }),
+    },
+  };
+}
+
+async function readLiveEvents(logDir: string, agentId: string) {
+  const raw = await fs.readFile(path.join(logDir, agentId, "live.jsonl"), "utf-8");
+  return raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+
+async function readSummary(logDir: string, agentId: string) {
+  return JSON.parse(await fs.readFile(path.join(logDir, agentId, "session.json"), "utf-8"));
+}
+
 const testRoot = path.join(process.cwd(), "test-plugin-home");
 const hookLogDir = path.join(process.cwd(), "test-session-logs-contribute");
 
@@ -63,12 +87,13 @@ describe("paseo-session-logger server entry", () => {
     await fs.rm(hookLogDir, { recursive: true, force: true });
   });
 
-  it("registers hooks and RPCs, and logs a record when an agent closes", async () => {
+  it("writes a live.jsonl and session.json per session as lifecycle events happen", async () => {
     process.env.PASEO_LOG_DIR = hookLogDir;
     const { server, hooks, rpcs, removed } = createFakeServer();
     const dispose = contribute(server);
 
     expect(hooks.has("agent.create.after")).toBe(true);
+    expect(hooks.has("agent.turn.before")).toBe(true);
     expect(hooks.has("agent.turn.after")).toBe(true);
     expect(hooks.has("agent.close.after")).toBe(true);
     expect(hooks.has("agent.archive.after")).toBe(true);
@@ -88,40 +113,87 @@ describe("paseo-session-logger server entry", () => {
       metadata: {},
     };
 
+    const paseo = fakePaseo({
+      "agent-123": [
+        {
+          provider: "opencode",
+          turnId: "turn-1",
+          timestamp: "2026-12-22T10:00:00.000Z",
+          seqStart: 1,
+          seqEnd: 1,
+          item: { type: "user_message", text: "hello" },
+        },
+        {
+          provider: "opencode",
+          turnId: "turn-0",
+          timestamp: "2026-12-22T09:00:00.000Z",
+          seqStart: 0,
+          seqEnd: 0,
+          item: { type: "user_message", text: "older turn" },
+        },
+        {
+          provider: "opencode",
+          turnId: "turn-1",
+          timestamp: "2026-12-22T10:00:05.000Z",
+          seqStart: 2,
+          seqEnd: 2,
+          item: { type: "assistant_message", text: "hi there" },
+        },
+      ],
+    });
+
     await hooks.get("agent.create.after")?.({ agent }, {});
+    await hooks.get("agent.turn.before")?.({ agent, turnId: "turn-1" }, {});
     await hooks.get("agent.turn.after")?.(
       { agent, turnId: "turn-1", outcome: { kind: "completed" } },
-      {},
+      { paseo },
     );
     await hooks.get("agent.close.after")?.({ agent }, {});
 
-    const files = await fs.readdir(hookLogDir);
-    const logFile = files.find((f) => f.startsWith("session-agent-123.json"));
-    expect(logFile).toBe("session-agent-123.json");
-
-    const parsed = JSON.parse(await fs.readFile(path.join(hookLogDir, logFile!), "utf-8"));
-    expect(parsed.id).toBe("agent-123");
-    expect(parsed.event).toBe("agent.close");
-    expect(parsed.provider).toBe("opencode");
-    expect(parsed.firstSeenAt).toBe(parsed.events[0].at);
-    expect(typeof parsed.recordedAt).toBe("string");
-    expect(parsed.events.map((e: { type: string }) => e.type)).toEqual([
+    const events = await readLiveEvents(hookLogDir, "agent-123");
+    expect(events.map((e: { type: string }) => e.type)).toEqual([
       "agent.create",
-      "agent.turn",
+      "agent.turn.before",
+      "agent.turn.after",
       "agent.close",
     ]);
-    expect(parsed.events[1]).toMatchObject({
+    expect(events[1]).toMatchObject({ sessionId: "agent-123", turnId: "turn-1" });
+    expect(events[2]).toMatchObject({
+      sessionId: "agent-123",
       turnId: "turn-1",
       outcome: { kind: "completed" },
     });
+    expect(events[2].entries).toHaveLength(2);
+    expect(events[2].entries.map((e: { item: { text: string } }) => e.item.text)).toEqual([
+      "hello",
+      "hi there",
+    ]);
+    expect(events[3]).toMatchObject({ type: "agent.close", sessionId: "agent-123" });
+
+    const summary = await readSummary(hookLogDir, "agent-123");
+    expect(summary).toMatchObject({
+      id: "agent-123",
+      workspaceId: "ws-1",
+      provider: "opencode",
+      title: "Demo agent",
+      lastEvent: "agent.close",
+      eventCount: 4,
+      liveLog: "live.jsonl",
+      lastTurnId: "turn-1",
+      lastOutcome: { kind: "completed" },
+    });
+    expect(summary.firstSeenAt).toBe(events[0].at);
+    expect(typeof summary.closedAt).toBe("string");
 
     const status = await callRpc(rpcs, getLoggerStatus, { agentId: "agent-123" });
     expect(status.savedCount).toBe(1);
     expect(status.savedByWorkspace).toEqual({ "ws-1": 1 });
     expect(status.session).toMatchObject({ agentId: "agent-123", saved: true });
+    expect(status.session?.file).toBe(path.join(hookLogDir, "agent-123", "live.jsonl"));
 
     await dispose();
     expect(removed).toEqual([
+      "agent.turn.before",
       "agent.create.after",
       "agent.turn.after",
       "agent.close.after",
@@ -129,32 +201,39 @@ describe("paseo-session-logger server entry", () => {
     ]);
   });
 
-  it("logs an archive record with the archive timestamp", async () => {
+  it("logs an archive event into the session folder with the archive timestamp", async () => {
     process.env.PASEO_LOG_DIR = hookLogDir;
     const { server, hooks } = createFakeServer();
     const dispose = contribute(server);
 
-    await hooks.get("agent.archive.after")?.({
-      agent: {
-        id: "agent-456",
-        workspaceId: null,
-        parentAgentId: null,
-        provider: "codex",
-        cwd: "/work",
-        title: null,
-        background: false,
-        metadata: {},
+    await hooks.get("agent.archive.after")?.(
+      {
+        agent: {
+          id: "agent-456",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "codex",
+          cwd: "/work",
+          title: null,
+          background: false,
+          metadata: {},
+        },
+        archivedAt: "2026-12-19T00:00:00.000Z",
       },
+      {},
+    );
+
+    const events = await readLiveEvents(hookLogDir, "agent-456");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "agent.archive",
+      sessionId: "agent-456",
       archivedAt: "2026-12-19T00:00:00.000Z",
-    }, {});
+    });
 
-    const files = await fs.readdir(hookLogDir);
-    const logFile = files.find((f) => f.startsWith("session-agent-456.json"));
-    expect(logFile).toBe("session-agent-456.json");
-
-    const parsed = JSON.parse(await fs.readFile(path.join(hookLogDir, logFile!), "utf-8"));
-    expect(parsed.event).toBe("agent.archive");
-    expect(parsed.events.at(-1).archivedAt).toBe("2026-12-19T00:00:00.000Z");
+    const summary = await readSummary(hookLogDir, "agent-456");
+    expect(summary.archivedAt).toBe("2026-12-19T00:00:00.000Z");
+    expect(summary.eventCount).toBe(1);
 
     await dispose();
   });
@@ -181,20 +260,24 @@ describe("paseo-session-logger server entry", () => {
     const savedConfig = JSON.parse(await fs.readFile(configFilePath(), "utf-8"));
     expect(savedConfig).toEqual({ logDir: customDir });
 
-    await hooks.get("agent.close.after")?.({
-      agent: {
-        id: "agent-777",
-        workspaceId: "ws-9",
-        parentAgentId: null,
-        provider: "opencode",
-        cwd: "C:/work",
-        title: "Custom folder agent",
-        background: false,
-        metadata: {},
+    await hooks.get("agent.close.after")?.(
+      {
+        agent: {
+          id: "agent-777",
+          workspaceId: "ws-9",
+          parentAgentId: null,
+          provider: "opencode",
+          cwd: "C:/work",
+          title: "Custom folder agent",
+          background: false,
+          metadata: {},
+        },
       },
-    }, {});
-    const customFiles = await fs.readdir(customDir);
-    expect(customFiles.some((f) => f === "session-agent-777.json")).toBe(true);
+      {},
+    );
+    expect(
+      (await fs.stat(path.join(customDir, "agent-777", "live.jsonl"))).isFile(),
+    ).toBe(true);
     expect(await fs.readdir(defaultDir).catch(() => [])).toEqual([]);
 
     const withAgent = await callRpc(rpcs, getLoggerStatus, { agentId: "agent-777" });
@@ -258,7 +341,7 @@ describe("paseo-session-logger server entry", () => {
     });
 
     await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-off" } }, {});
-    expect(await fs.readdir(customDir)).toEqual([]);
+    await expect(fs.stat(path.join(customDir, "agent-off"))).rejects.toThrow();
 
     const on = await callRpc(rpcs, setLoggerEnabled, { enabled: true });
     expect(on.enabled).toBe(true);
@@ -268,8 +351,7 @@ describe("paseo-session-logger server entry", () => {
     });
 
     await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-on" } }, {});
-    const files = await fs.readdir(customDir);
-    expect(files.some((f) => f === "session-agent-on.json")).toBe(true);
+    expect((await fs.stat(path.join(customDir, "agent-on", "live.jsonl"))).isFile()).toBe(true);
 
     await dispose();
 

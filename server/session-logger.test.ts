@@ -122,6 +122,88 @@ describe("SessionLogger", () => {
     });
   });
 
+  it("appends live.jsonl events and session.json summary in a folder per session", async () => {
+    const logger = new SessionLogger();
+    await logger.activate();
+    const agent = {
+      id: "agent-live",
+      workspaceId: "ws-live",
+      parentAgentId: null,
+      provider: "opencode",
+      title: "Live session",
+      cwd: "C:/work",
+      background: false,
+      metadata: {},
+    };
+
+    await logger.recordSessionEvent(agent, "agent.create");
+    await logger.recordSessionEvent(agent, "agent.turn.before", { turnId: "t1" });
+    await logger.recordSessionEvent(agent, "agent.turn.after", {
+      turnId: "t1",
+      outcome: { kind: "completed" },
+      entries: [
+        {
+          timestamp: "2026-12-22T10:00:00.000Z",
+          provider: "opencode",
+          seqStart: 1,
+          seqEnd: 1,
+          item: { type: "user_message", text: "hello live" },
+        },
+      ],
+    });
+
+    const liveFile = path.join(testLogDir, "agent-live", "live.jsonl");
+    const lines = (await fs.readFile(liveFile, "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(lines.map((line) => line.type)).toEqual([
+      "agent.create",
+      "agent.turn.before",
+      "agent.turn.after",
+    ]);
+    expect(lines[2].entries[0].item.text).toBe("hello live");
+
+    const summary = JSON.parse(
+      await fs.readFile(path.join(testLogDir, "agent-live", "session.json"), "utf-8"),
+    );
+    expect(summary).toMatchObject({
+      id: "agent-live",
+      workspaceId: "ws-live",
+      title: "Live session",
+      eventCount: 3,
+      lastEvent: "agent.turn.after",
+      lastTurnId: "t1",
+      lastOutcome: { kind: "completed" },
+      liveLog: "live.jsonl",
+    });
+    expect(logger.getStatus("agent-live").savedCount).toBe(1);
+
+    const reloaded = new SessionLogger();
+    await reloaded.activate();
+    const status = reloaded.getStatus("agent-live");
+    expect(status.savedCount).toBe(1);
+    expect(status.savedByWorkspace).toEqual({ "ws-live": 1 });
+    expect(status.session).toMatchObject({ agentId: "agent-live", saved: true, file: liveFile });
+  });
+
+  it("rotates session folders when rotation is enabled", async () => {
+    const logger = new SessionLogger({ rotateLogs: true, maxLogFiles: 2 });
+    await logger.activate();
+
+    for (let i = 1; i <= 3; i++) {
+      await logger.recordSessionEvent({ id: `folder-${i}`, workspaceId: "ws-r" }, "agent.create");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const dirs = (await fs.readdir(testLogDir, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+    expect(dirs).toHaveLength(2);
+    expect(dirs).not.toContain("folder-1");
+    expect(logger.getStatus().savedCount).toBe(2);
+  });
+
   it("rescans the new folder after useLogDir", async () => {
     const first = new SessionLogger();
     await first.activate();

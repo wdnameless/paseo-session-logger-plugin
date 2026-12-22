@@ -30,6 +30,8 @@ interface SessionLogRecord {
 
 const DEFAULT_MAX_LOG_FILES = 10;
 const LOG_PREFIX = "[paseo-session-logger]";
+const LIVE_LOG_FILE = "live.jsonl";
+const SUMMARY_FILE = "session.json";
 
 const consoleLogger: SessionLoggerLog = {
   info: (message) => console.log(`${LOG_PREFIX} ${message}`),
@@ -45,6 +47,18 @@ export function defaultLogDir(): string {
 
 function sanitizeFilePart(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/** Keeps the newest record per session id, so legacy files and session folders both count once. */
+function dedupeRecords(records: SessionLogRecord[]): SessionLogRecord[] {
+  const byId = new Map<string, SessionLogRecord>();
+  for (const record of records) {
+    const existing = byId.get(record.id);
+    if (!existing || record.savedAt > existing.savedAt) {
+      byId.set(record.id, record);
+    }
+  }
+  return [...byId.values()];
 }
 
 export class SessionLogger {
@@ -96,9 +110,10 @@ export class SessionLogger {
   }
 
   /**
-   * Records a lifecycle event into one JSON log per session. The file is
-   * created on the first event and updated in place on later events so logs
-   * appear as soon as sessions are created or complete turns.
+   * Appends one JSON line to the session's live.jsonl and refreshes its
+   * session.json summary. Each session gets its own folder, and every write
+   * is flushed immediately so another agent can tail the log while the
+   * session is still running.
    */
   public recordSessionEvent(
     session: LoggedSession,
@@ -193,45 +208,85 @@ export class SessionLogger {
     event: string,
     details: Record<string, unknown>,
   ): Promise<void> {
-    await fs.mkdir(this.logDir, { recursive: true });
-    const logFile = path.join(this.logDir, `session-${sanitizeFilePart(session.id)}.json`);
+    const sessionDir = path.join(this.logDir, sanitizeFilePart(session.id));
+    const liveFile = path.join(sessionDir, LIVE_LOG_FILE);
+    const summaryFile = path.join(sessionDir, SUMMARY_FILE);
     const at = new Date().toISOString();
+    await fs.mkdir(sessionDir, { recursive: true });
 
-    let existing: Record<string, unknown> | null = null;
-    try {
-      const parsed: unknown = JSON.parse(await fs.readFile(logFile, "utf-8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>;
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && !(error instanceof SyntaxError)) {
-        this.logger.error(`Failed to read existing session log ${logFile}`, error);
-      }
-    }
+    const existingSummary = await this.readSummary(summaryFile);
+    const firstSeenAt =
+      typeof existingSummary?.firstSeenAt === "string" ? existingSummary.firstSeenAt : at;
+    const previousCount =
+      typeof existingSummary?.eventCount === "number" ? existingSummary.eventCount : 0;
 
-    const events = Array.isArray(existing?.events) ? [...(existing.events as unknown[])] : [];
-    events.push({ type: event, at, ...details });
-    const firstSeenAt = typeof existing?.firstSeenAt === "string" ? existing.firstSeenAt : at;
-    const record: Record<string, unknown> = {
+    const line: Record<string, unknown> = {
+      at,
+      type: event,
+      sessionId: session.id,
+      workspaceId: typeof session.workspaceId === "string" ? session.workspaceId : null,
+      parentAgentId: typeof session.parentAgentId === "string" ? session.parentAgentId : null,
+      provider: typeof session.provider === "string" ? session.provider : null,
+      title: typeof session.title === "string" ? session.title : null,
+      cwd: typeof session.cwd === "string" ? session.cwd : null,
+      ...details,
+    };
+    await fs.appendFile(liveFile, `${JSON.stringify(line)}\n`, "utf-8");
+
+    const summary: Record<string, unknown> = {
+      ...existingSummary,
       ...session,
       id: session.id,
       firstSeenAt,
       updatedAt: at,
       lastEvent: event,
-      event,
-      recordedAt: at,
-      events,
+      eventCount: previousCount + 1,
+      liveLog: LIVE_LOG_FILE,
     };
-    await fs.writeFile(logFile, `${JSON.stringify(record, null, 2)}\n`, "utf-8");
+    if (event === "agent.turn.after") {
+      summary.lastTurnId = details.turnId ?? null;
+      summary.lastOutcome = details.outcome ?? null;
+    } else if (event === "agent.close") {
+      summary.closedAt = at;
+    } else if (event === "agent.archive") {
+      summary.archivedAt = typeof details.archivedAt === "string" ? details.archivedAt : at;
+    }
+    await this.writeFileAtomic(summaryFile, `${JSON.stringify(summary, null, 2)}\n`);
+
     this.upsertRecord({
       id: session.id,
       workspaceId: typeof session.workspaceId === "string" ? session.workspaceId : null,
       savedAt: at,
-      file: logFile,
+      file: liveFile,
     });
-    this.logger.info(`Session ${session.id} event ${event} logged to ${logFile}`);
+    this.logger.info(`Session ${session.id} event ${event} -> ${liveFile}`);
     await this.rotateLogsIfNeeded();
+  }
+
+  private async readSummary(summaryFile: string): Promise<Record<string, unknown> | null> {
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(summaryFile, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && !(error instanceof SyntaxError)) {
+        this.logger.error(`Failed to read session summary ${summaryFile}`, error);
+      }
+    }
+    return null;
+  }
+
+  private async writeFileAtomic(target: string, content: string): Promise<void> {
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(temp, content, "utf-8");
+    try {
+      await fs.rename(temp, target);
+    } catch (error) {
+      await fs.rm(temp, { force: true });
+      await fs.writeFile(target, content, "utf-8");
+    }
   }
 
   private upsertRecord(record: SessionLogRecord): void {
@@ -247,16 +302,40 @@ export class SessionLogger {
 
   private async refreshRecords(): Promise<void> {
     try {
-      const files = (await fs.readdir(this.logDir)).filter(
-        (file) => file.startsWith("session-") && file.endsWith(".json"),
-      );
+      const entries = await fs.readdir(this.logDir, { withFileTypes: true });
       const records: SessionLogRecord[] = [];
-      for (const file of files) {
-        const fullPath = path.join(this.logDir, file);
+      for (const entry of entries) {
+        const entryPath = path.join(this.logDir, entry.name);
+        if (entry.isDirectory()) {
+          const summaryPath = path.join(entryPath, SUMMARY_FILE);
+          try {
+            const [raw, stats] = await Promise.all([
+              fs.readFile(summaryPath, "utf-8"),
+              fs.stat(summaryPath),
+            ]);
+            const parsed: unknown = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+            const id = (parsed as { id?: unknown }).id;
+            if (typeof id !== "string") continue;
+            const workspaceId = (parsed as { workspaceId?: unknown }).workspaceId;
+            records.push({
+              id,
+              workspaceId: typeof workspaceId === "string" ? workspaceId : null,
+              savedAt: new Date(stats.mtimeMs).toISOString(),
+              file: path.join(entryPath, LIVE_LOG_FILE),
+            });
+          } catch {
+            // Ignore folders that are not session log folders.
+          }
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.startsWith("session-") || !entry.name.endsWith(".json")) {
+          continue;
+        }
         try {
           const [raw, stats] = await Promise.all([
-            fs.readFile(fullPath, "utf-8"),
-            fs.stat(fullPath),
+            fs.readFile(entryPath, "utf-8"),
+            fs.stat(entryPath),
           ]);
           const parsed: unknown = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
@@ -267,13 +346,13 @@ export class SessionLogger {
             id,
             workspaceId: typeof workspaceId === "string" ? workspaceId : null,
             savedAt: new Date(stats.mtimeMs).toISOString(),
-            file: fullPath,
+            file: entryPath,
           });
         } catch {
-          // Ignore unreadable or malformed log files.
+          // Ignore unreadable or malformed legacy log files.
         }
       }
-      this.records = records;
+      this.records = dedupeRecords(records);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         this.logger.error("Failed to read log directory", error);
@@ -285,27 +364,44 @@ export class SessionLogger {
   private async rotateLogsIfNeeded(): Promise<void> {
     if (!this.rotateLogs) return;
     try {
-      const files = await fs.readdir(this.logDir);
-      const logFiles = files
-        .filter((f) => f.startsWith("session-") && f.endsWith(".json"))
-        .map((f) => path.join(this.logDir, f));
-
-      if (logFiles.length > this.maxLogFiles) {
-        // Sort by modification time ascending (oldest first)
-        const fileStats = await Promise.all(
-          logFiles.map(async (f) => ({ path: f, mtime: (await fs.stat(f)).mtimeMs })),
-        );
-        fileStats.sort((a, b) => a.mtime - b.mtime);
-
-        const filesToDelete = fileStats.slice(0, fileStats.length - this.maxLogFiles);
-        const deleted = new Set<string>();
-        for (const file of filesToDelete) {
-          await fs.unlink(file.path);
-          deleted.add(file.path);
-          this.logger.info(`Rotated old log file: ${file.path}`);
+      const entries = await fs.readdir(this.logDir, { withFileTypes: true });
+      const logEntries: Array<{ path: string; mtime: number; directory: boolean }> = [];
+      for (const entry of entries) {
+        const entryPath = path.join(this.logDir, entry.name);
+        if (entry.isDirectory()) {
+          try {
+            const stats = await fs.stat(path.join(entryPath, SUMMARY_FILE));
+            logEntries.push({ path: entryPath, mtime: stats.mtimeMs, directory: true });
+          } catch {
+            // Not a session folder.
+          }
+        } else if (
+          entry.isFile() &&
+          entry.name.startsWith("session-") &&
+          entry.name.endsWith(".json")
+        ) {
+          try {
+            const stats = await fs.stat(entryPath);
+            logEntries.push({ path: entryPath, mtime: stats.mtimeMs, directory: false });
+          } catch {
+            // Already removed.
+          }
         }
-        if (deleted.size > 0) {
-          this.records = this.records.filter((record) => !deleted.has(record.file));
+      }
+
+      if (logEntries.length > this.maxLogFiles) {
+        logEntries.sort((a, b) => a.mtime - b.mtime);
+        const entriesToDelete = logEntries.slice(0, logEntries.length - this.maxLogFiles);
+        for (const item of entriesToDelete) {
+          if (item.directory) {
+            await fs.rm(item.path, { recursive: true, force: true });
+          } else {
+            await fs.unlink(item.path);
+          }
+          this.logger.info(`Rotated old ${item.directory ? "session folder" : "log file"}: ${item.path}`);
+        }
+        if (entriesToDelete.length > 0) {
+          await this.refreshRecords();
         }
       }
     } catch (error) {

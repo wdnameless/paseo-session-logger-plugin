@@ -7,6 +7,7 @@ import {
 } from "./server/config-store.js";
 import { resolveLogDir, isInsidePaseoAppDir } from "./server/log-dir.js";
 import { defaultLogDir, SessionLogger } from "./server/session-logger.js";
+import { readTurnEntries } from "./server/turn-timeline.js";
 import {
   getLoggerStatus,
   resetLoggerLogDir,
@@ -99,9 +100,19 @@ export default function contribute(server: PluginServerContext) {
     await logger.recordSessionEvent({ ...agent }, "agent.create");
   });
 
-  const removeTurnHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
+  const removeTurnBeforeHook = server.addHook("agent.turn.before", async ({ agent, turnId }) => {
     await ready;
-    await logger.recordSessionEvent({ ...agent }, "agent.turn", { turnId, outcome });
+    await logger.recordSessionEvent({ ...agent }, "agent.turn.before", { turnId });
+  });
+
+  const removeTurnHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+    await ready;
+    const entries = await readTurnEntries(context?.paseo, agent.id, turnId);
+    await logger.recordSessionEvent({ ...agent }, "agent.turn.after", {
+      turnId,
+      outcome,
+      ...(entries ? { entries } : {}),
+    });
   });
 
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
@@ -115,6 +126,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    removeTurnBeforeHook();
     removeCreateHook();
     removeTurnHook();
     removeCloseHook();
