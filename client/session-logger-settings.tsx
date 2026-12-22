@@ -1,16 +1,8 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import {
-  SettingsAction,
-  SettingsCard,
-  SettingsInput,
-  SettingsRow,
-  SettingsSection,
-  useToast,
-} from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import {
   resetLoggerLogDir,
   setLoggerLogDir,
@@ -25,7 +17,7 @@ function describeError(error: unknown): string {
 }
 
 function formatTimestamp(iso: string | null): string {
-  if (!iso) return "Never";
+  if (!iso) return "never";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
@@ -41,11 +33,11 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   const setLogDir = useRpc(setLoggerLogDir);
   const resetLogDir = useRpc(resetLoggerLogDir);
   const queryClient = useQueryClient();
-  const toast = useToast();
 
   const [draft, setDraft] = useState("");
   const [syncedSignature, setSyncedSignature] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<"save" | "reset" | null>(null);
 
   useEffect(() => {
@@ -55,6 +47,7 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
     setDraft(status.configuredLogDir || status.logDir);
     setSyncedSignature(signature);
     setError(null);
+    setNotice(null);
   }, [status, syncedSignature]);
 
   async function applyUpdatedStatus(updated: SessionLoggerStatus) {
@@ -66,18 +59,18 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
     const target = draft.trim();
     if (!target) {
       setError("Enter a folder path.");
+      setNotice(null);
       return;
     }
     setBusy("save");
     setError(null);
+    setNotice(null);
     try {
       const updated = await setLogDir({ logDir: target });
       await applyUpdatedStatus(updated);
-      toast.show("Log folder updated", { variant: "success" });
+      setNotice("Log folder saved.");
     } catch (caught) {
-      const message = describeError(caught);
-      setError(message);
-      toast.error(message);
+      setError(describeError(caught));
     } finally {
       setBusy(null);
     }
@@ -86,125 +79,192 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   async function handleReset() {
     setBusy("reset");
     setError(null);
+    setNotice(null);
     try {
       const updated = await resetLogDir({});
       await applyUpdatedStatus(updated);
-      toast.show("Using the default log folder", { variant: "success" });
+      setNotice("Using the default log folder.");
     } catch (caught) {
-      const message = describeError(caught);
-      setError(message);
-      toast.error(message);
+      setError(describeError(caught));
     } finally {
       setBusy(null);
     }
   }
 
+  const colors = theme.colors;
+  const fontSize = theme.fontSize?.sm ?? 12;
+  const fontSizeBase = theme.fontSize?.base ?? 14;
+  const fontSizeHeading = theme.fontSize?.lg ?? 16;
+
   if (!status) {
     return (
-      <View style={{ gap: 20, paddingBottom: 24 }}>
-        <SettingsSection title="Session Logger">
-          <SettingsCard>
-            <SettingsRow
-              label={statusQuery.isError ? "Could not load status" : "Loading status…"}
-              hint={statusQuery.isError ? describeError(statusQuery.error) : undefined}
-            />
-            {statusQuery.isError ? (
-              <SettingsAction
-                label="Connection"
-                actionLabel="Retry"
-                onPress={() => {
-                  void statusQuery.refetch();
-                }}
-              />
-            ) : null}
-          </SettingsCard>
-        </SettingsSection>
+      <View style={{ gap: 10, paddingTop: 4 }}>
+        <Text
+          style={{
+            color: statusQuery.isError ? colors.statusDanger : colors.foregroundMuted,
+            fontSize,
+          }}
+        >
+          {statusQuery.isError ? describeError(statusQuery.error) : "Loading…"}
+        </Text>
+        {statusQuery.isError ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              void statusQuery.refetch();
+            }}
+          >
+            <Text style={{ color: colors.accent, fontSize, fontWeight: "500" }}>Retry</Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   }
 
-  return (
-    <View style={{ gap: 20, paddingBottom: 24 }}>
-      <SettingsSection title="Status" info="Live status reported by the Paseo daemon.">
-        <SettingsCard>
-          <SettingsRow
-            label="Logging"
-            hint={
-              status.enabled
-                ? "Sessions are saved when they close or are archived."
-                : "Session logging is paused."
-            }
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 4,
-                  backgroundColor: status.enabled
-                    ? theme.colors.statusSuccess
-                    : theme.colors.statusDanger,
-                }}
-              />
-              <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>
-                {status.enabled ? "Enabled" : "Paused"}
-              </Text>
-            </View>
-          </SettingsRow>
-          <SettingsRow label="Current folder" hint={status.logDir} />
-          <SettingsRow
-            label="Saved sessions"
-            hint={`${status.savedCount} file${status.savedCount === 1 ? "" : "s"} · last ${formatTimestamp(status.lastSavedAt)}`}
-          />
-          {status.session ? (
-            <SettingsRow
-              label="This session"
-              hint={
-                status.session.saved
-                  ? `Saved ${formatTimestamp(status.session.savedAt)}`
-                  : "Not saved yet — saved when the session closes."
-              }
-            />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+  const currentPath = status.configuredLogDir || status.logDir;
+  const canSave = busy === null && draft.trim().length > 0 && draft.trim() !== currentPath;
+  const savedSummary =
+    status.savedCount === 0
+      ? "No sessions saved yet"
+      : `${status.savedCount} session${status.savedCount === 1 ? "" : "s"} saved · last ${formatTimestamp(status.lastSavedAt)}`;
 
-      <SettingsSection
-        title="Log folder"
-        info="Full path on the daemon machine. The folder is created if it does not exist."
+  return (
+    <View style={{ gap: 24, paddingBottom: 32 }}>
+      <View
+        style={{
+          gap: 8,
+          padding: 16,
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+        }}
       >
-        <SettingsCard>
-          <SettingsInput
-            key={syncedSignature ?? "synced"}
-            label="Folder path"
-            hint={`Default: ${status.defaultLogDir}`}
-            initialValue={status.configuredLogDir || status.logDir}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: status.enabled ? colors.statusSuccess : colors.statusWarning,
+            }}
+          />
+          <Text style={{ color: colors.foreground, fontSize: fontSizeHeading, fontWeight: "600" }}>
+            {status.enabled ? "Session logging is on" : "Session logging is paused"}
+          </Text>
+        </View>
+        <Text style={{ color: colors.foregroundMuted, fontSize, lineHeight: 17 }}>
+          {savedSummary}
+        </Text>
+      </View>
+
+      <View style={{ gap: 8 }}>
+        <Text
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: 11,
+            fontWeight: "600",
+            letterSpacing: 0.7,
+          }}
+        >
+          LOG FOLDER
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <TextInput
+            value={draft}
             onChangeText={(text) => {
               setDraft(text);
               setError(null);
+              setNotice(null);
+            }}
+            onSubmitEditing={() => {
+              if (canSave) void handleSave();
             }}
             placeholder={status.defaultLogDir}
-            error={error}
-            disabled={busy !== null}
+            placeholderTextColor={colors.foregroundMuted}
+            selectionColor={colors.accent}
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            editable={busy === null}
+            accessibilityLabel="Log folder path"
+            style={{
+              flex: 1,
+              height: 40,
+              paddingHorizontal: 12,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: error ? colors.statusDanger : colors.border,
+              backgroundColor: colors.surface1,
+              color: colors.foreground,
+              fontSize: fontSizeBase,
+            }}
           />
-          <SettingsAction
-            label="Save folder path"
-            actionLabel={busy === "save" ? "Saving…" : "Save"}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Save log folder"
+            disabled={!canSave}
             onPress={() => {
               void handleSave();
             }}
-            disabled={busy !== null || draft.trim().length === 0}
-          />
-          <SettingsAction
-            label="Default folder"
-            actionLabel={busy === "reset" ? "Resetting…" : "Use default"}
-            onPress={() => {
-              void handleReset();
-            }}
-            disabled={busy !== null || !status.configuredLogDir}
-          />
-        </SettingsCard>
-      </SettingsSection>
+            style={({ pressed }) => ({
+              height: 40,
+              paddingHorizontal: 16,
+              borderRadius: 10,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: canSave ? colors.accent : colors.surface2,
+              opacity: pressed && canSave ? 0.85 : 1,
+            })}
+          >
+            <Text
+              style={{
+                color: canSave ? colors.accentForeground : colors.foregroundMuted,
+                fontSize: fontSizeBase,
+                fontWeight: "600",
+              }}
+            >
+              {busy === "save" ? "Saving…" : "Save"}
+            </Text>
+          </Pressable>
+        </View>
+        {error ? (
+          <Text style={{ color: colors.statusDanger, fontSize }}>{error}</Text>
+        ) : notice ? (
+          <Text style={{ color: colors.statusSuccess, fontSize }}>{notice}</Text>
+        ) : null}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            marginTop: 2,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="middle"
+            style={{ flex: 1, color: colors.foregroundMuted, fontSize: 11 }}
+          >
+            Default: {status.defaultLogDir}
+          </Text>
+          {status.configuredLogDir ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Reset to default log folder"
+              disabled={busy !== null}
+              hitSlop={6}
+              onPress={() => {
+                void handleReset();
+              }}
+            >
+              <Text style={{ color: colors.accent, fontSize, fontWeight: "500" }}>
+                {busy === "reset" ? "Resetting…" : "Reset to default"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
     </View>
   );
 }

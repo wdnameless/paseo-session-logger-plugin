@@ -6,29 +6,25 @@ export function WorkspaceLogBadge({ workspaceId }: PluginWorkspaceRowBadgeItemPr
   const { data: status } = useLoggerStatus();
   if (!status) return null;
 
-  const count = status.savedByWorkspace[workspaceId] ?? 0;
-
   if (!status.enabled) {
     return (
       <WorkspaceRowBadge
         icon="FileX"
-        label="Logging off"
         tone="warning"
         accessibilityLabel="Session logger is paused"
       />
     );
   }
 
+  const count = status.savedByWorkspace[workspaceId] ?? 0;
+  if (count === 0) return null;
+
   return (
     <WorkspaceRowBadge
-      icon="ScrollText"
-      label={count > 0 ? `Logs ${count}` : "Logging on"}
-      tone="success"
-      accessibilityLabel={
-        count > 0
-          ? `Session logger: ${count} saved sessions in this workspace`
-          : "Session logger is on"
-      }
+      icon="FileText"
+      label={String(count)}
+      tone="muted"
+      accessibilityLabel={`${count} saved session${count === 1 ? "" : "s"} logged`}
     />
   );
 }
