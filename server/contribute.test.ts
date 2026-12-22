@@ -48,6 +48,7 @@ describe("paseo-session-logger server entry", () => {
   const originalHome = process.env.PASEO_HOME;
 
   beforeEach(async () => {
+    process.env.PASEO_HOME = testRoot;
     await fs.rm(testRoot, { recursive: true, force: true });
     await fs.rm(hookLogDir, { recursive: true, force: true });
   });
