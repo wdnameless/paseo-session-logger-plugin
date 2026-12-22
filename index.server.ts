@@ -1,10 +1,16 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { clearConfig, loadConfig, saveConfig } from "./server/config-store.js";
+import {
+  clearConfig,
+  loadConfig,
+  saveConfig,
+  type SessionLoggerConfigFile,
+} from "./server/config-store.js";
 import { resolveLogDir } from "./server/log-dir.js";
 import { defaultLogDir, SessionLogger } from "./server/session-logger.js";
 import {
   getLoggerStatus,
   resetLoggerLogDir,
+  setLoggerEnabled,
   setLoggerLogDir,
   type SessionLoggerStatus,
 } from "./shared/session-logger.js";
@@ -12,12 +18,16 @@ import {
 export default function contribute(server: PluginServerContext) {
   const logger = new SessionLogger();
   let configuredLogDir = "";
+  let currentConfig: SessionLoggerConfigFile = {};
 
   const ready = (async () => {
-    const config = await loadConfig();
-    if (config.logDir) {
-      configuredLogDir = config.logDir;
-      await logger.useLogDir(config.logDir);
+    currentConfig = await loadConfig();
+    if (currentConfig.logDir) {
+      configuredLogDir = currentConfig.logDir;
+      await logger.useLogDir(currentConfig.logDir);
+    }
+    if (currentConfig.enabled !== undefined) {
+      logger.setEnabled(currentConfig.enabled);
     }
     await logger.activate();
   })().catch((error) => {
@@ -35,10 +45,19 @@ export default function contribute(server: PluginServerContext) {
     return buildStatus(agentId);
   });
 
+  server.handle(setLoggerEnabled, async ({ enabled }) => {
+    await ready;
+    currentConfig = { ...currentConfig, enabled };
+    await saveConfig(currentConfig);
+    logger.setEnabled(enabled);
+    return buildStatus();
+  });
+
   server.handle(setLoggerLogDir, async ({ logDir }) => {
     await ready;
     const resolved = await resolveLogDir(logDir);
-    await saveConfig({ logDir: resolved });
+    currentConfig = { ...currentConfig, logDir: resolved };
+    await saveConfig(currentConfig);
     configuredLogDir = resolved;
     await logger.useLogDir(resolved);
     return buildStatus();
@@ -46,7 +65,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(resetLoggerLogDir, async () => {
     await ready;
-    await clearConfig();
+    const next: SessionLoggerConfigFile = { ...currentConfig };
+    delete next.logDir;
+    if (Object.keys(next).length === 0) {
+      await clearConfig();
+    } else {
+      await saveConfig(next);
+    }
+    currentConfig = next;
     configuredLogDir = "";
     await logger.useLogDir(defaultLogDir());
     return buildStatus();

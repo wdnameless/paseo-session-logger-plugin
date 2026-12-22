@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 export interface SessionLoggerConfigFile {
   logDir?: string;
+  enabled?: boolean;
 }
 
 export function pluginDataDir(): string {
@@ -20,8 +21,15 @@ export async function loadConfig(): Promise<SessionLoggerConfigFile> {
     const raw = await fs.readFile(configFilePath(), "utf-8");
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const logDir = (parsed as { logDir?: unknown }).logDir;
-    return typeof logDir === "string" && logDir.trim() ? { logDir: logDir.trim() } : {};
+    const record = parsed as { logDir?: unknown; enabled?: unknown };
+    const config: SessionLoggerConfigFile = {};
+    if (typeof record.logDir === "string" && record.logDir.trim()) {
+      config.logDir = record.logDir.trim();
+    }
+    if (typeof record.enabled === "boolean") {
+      config.enabled = record.enabled;
+    }
+    return config;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     console.error("[paseo-session-logger] failed to read config.json", error);

@@ -30,6 +30,12 @@ export const getLoggerStatus = defineRpc({
   output: sessionLoggerStatusSchema,
 });
 
+export const setLoggerEnabled = defineRpc({
+  name: "logger.set-enabled",
+  input: z.object({ enabled: z.boolean() }),
+  output: sessionLoggerStatusSchema,
+});
+
 export const setLoggerLogDir = defineRpc({
   name: "logger.set-log-dir",
   input: z.object({ logDir: z.string().max(4096) }),

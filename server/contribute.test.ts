@@ -6,6 +6,7 @@ import contribute from "../index.server.js";
 import {
   getLoggerStatus,
   resetLoggerLogDir,
+  setLoggerEnabled,
   setLoggerLogDir,
 } from "../shared/session-logger.js";
 import { configFilePath } from "./config-store.js";
@@ -70,6 +71,7 @@ describe("paseo-session-logger server entry", () => {
     expect(hooks.has("agent.close.after")).toBe(true);
     expect(hooks.has("agent.archive.after")).toBe(true);
     expect(rpcs.has("logger.status")).toBe(true);
+    expect(rpcs.has("logger.set-enabled")).toBe(true);
     expect(rpcs.has("logger.set-log-dir")).toBe(true);
     expect(rpcs.has("logger.reset-log-dir")).toBe(true);
 
@@ -204,6 +206,57 @@ describe("paseo-session-logger server entry", () => {
     expect(status.configuredLogDir).toBe(customDir);
 
     await dispose();
+  });
+
+  it("toggles session logging on and off over RPC and persists the choice", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const { server, hooks, rpcs } = createFakeServer();
+    const dispose = contribute(server);
+    const agent = {
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "opencode",
+      cwd: "C:/work",
+      title: null,
+      background: false,
+      metadata: {},
+    };
+
+    const off = await callRpc(rpcs, setLoggerEnabled, { enabled: false });
+    expect(off.enabled).toBe(false);
+    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({ enabled: false });
+
+    const customDir = path.join(testRoot, "toggled-logs");
+    const withDir = await callRpc(rpcs, setLoggerLogDir, { logDir: customDir });
+    expect(withDir.enabled).toBe(false);
+    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({
+      enabled: false,
+      logDir: customDir,
+    });
+
+    await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-off" } }, {});
+    expect(await fs.readdir(customDir)).toEqual([]);
+
+    const on = await callRpc(rpcs, setLoggerEnabled, { enabled: true });
+    expect(on.enabled).toBe(true);
+    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({
+      enabled: true,
+      logDir: customDir,
+    });
+
+    await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-on" } }, {});
+    const files = await fs.readdir(customDir);
+    expect(files.some((f) => f.startsWith("session-agent-on-"))).toBe(true);
+
+    await dispose();
+
+    const reloaded = createFakeServer();
+    const disposeReloaded = contribute(reloaded.server);
+    const status = await callRpc(reloaded.rpcs, getLoggerStatus, {});
+    expect(status.enabled).toBe(true);
+    expect(status.logDir).toBe(customDir);
+    await disposeReloaded();
   });
 
   it("persists the log folder across plugin reloads", async () => {

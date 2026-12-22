@@ -1,10 +1,12 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   resetLoggerLogDir,
+  setLoggerEnabled,
   setLoggerLogDir,
   type SessionLoggerStatus,
 } from "../shared/session-logger.js";
@@ -31,6 +33,7 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   const statusQuery = useLoggerStatus();
   const status = statusQuery.data;
   const setLogDir = useRpc(setLoggerLogDir);
+  const setEnabled = useRpc(setLoggerEnabled);
   const resetLogDir = useRpc(resetLoggerLogDir);
   const queryClient = useQueryClient();
 
@@ -38,7 +41,7 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   const [syncedSignature, setSyncedSignature] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"save" | "reset" | null>(null);
+  const [busy, setBusy] = useState<"save" | "reset" | "toggle" | null>(null);
 
   useEffect(() => {
     if (!status) return;
@@ -84,6 +87,23 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
       const updated = await resetLogDir({});
       await applyUpdatedStatus(updated);
       setNotice("Using the default log folder.");
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleToggle() {
+    if (!status) return;
+    const next = !status.enabled;
+    setBusy("toggle");
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await setEnabled({ enabled: next });
+      await applyUpdatedStatus(updated);
+      setNotice(updated.enabled ? "Session logging turned on." : "Session logging turned off.");
     } catch (caught) {
       setError(describeError(caught));
     } finally {
@@ -149,9 +169,51 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
               backgroundColor: status.enabled ? colors.statusSuccess : colors.statusWarning,
             }}
           />
-          <Text style={{ color: colors.foreground, fontSize: fontSizeHeading, fontWeight: "600" }}>
+          <Text
+            style={{
+              flex: 1,
+              color: colors.foreground,
+              fontSize: fontSizeHeading,
+              fontWeight: "600",
+            }}
+          >
             {status.enabled ? "Session logging is on" : "Session logging is paused"}
           </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={status.enabled ? "Turn session logging off" : "Turn session logging on"}
+            disabled={busy !== null}
+            onPress={() => {
+              void handleToggle();
+            }}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              height: 32,
+              paddingHorizontal: 12,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: status.enabled ? colors.surface2 : colors.accent,
+              opacity: pressed && busy === null ? 0.85 : 1,
+            })}
+          >
+            <Icon
+              name="Power"
+              size={12}
+              color={status.enabled ? colors.foreground : colors.accentForeground}
+            />
+            <Text
+              style={{
+                color: status.enabled ? colors.foreground : colors.accentForeground,
+                fontSize,
+                fontWeight: "600",
+              }}
+            >
+              {busy === "toggle" ? "…" : status.enabled ? "Turn off" : "Turn on"}
+            </Text>
+          </Pressable>
         </View>
         <Text style={{ color: colors.foregroundMuted, fontSize, lineHeight: 17 }}>
           {savedSummary}
