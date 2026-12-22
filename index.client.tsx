@@ -1,10 +1,19 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SessionLoggerSettings } from "./client/session-logger-settings.js";
+import { SessionLoggerSidebarToggle } from "./client/session-logger-sidebar-toggle.js";
 import { SessionStatusIndicator } from "./client/session-status-indicator.js";
 import { WorkspaceLogBadge } from "./client/workspace-log-badge.js";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void | Promise<void>> = [];
+
+  cleanups.push(
+    client.addSidebarHeaderItem({
+      id: "session-logger-toggle",
+      title: "Session Logger",
+      Component: SessionLoggerSidebarToggle,
+    }),
+  );
 
   cleanups.push(
     client.addSettingsScreen({
