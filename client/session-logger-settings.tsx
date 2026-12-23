@@ -6,21 +6,11 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   resetLoggerLogDir,
-  resetSessionLoggerLogDir,
   setLoggerEnabled,
   setLoggerLogDir,
-  setSessionLoggerEnabled,
-  setSessionLoggerLogDir,
-  type SessionLoggerSession,
   type SessionLoggerStatus,
 } from "../shared/session-logger.js";
-import {
-  LOGGER_QUERY_ROOT,
-  LOGGER_SESSIONS_QUERY_KEY,
-  loggerStatusQueryKey,
-  useLoggerSessions,
-  useLoggerStatus,
-} from "./queries.js";
+import { LOGGER_QUERY_ROOT, loggerStatusQueryKey, useLoggerStatus } from "./queries.js";
 
 function describeError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -45,11 +35,6 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   const setLogDir = useRpc(setLoggerLogDir);
   const setEnabled = useRpc(setLoggerEnabled);
   const resetLogDir = useRpc(resetLoggerLogDir);
-  const sessionsQuery = useLoggerSessions();
-  const sessions = sessionsQuery.data?.sessions ?? [];
-  const setSessionEnabledRpc = useRpc(setSessionLoggerEnabled);
-  const setSessionLogDirRpc = useRpc(setSessionLoggerLogDir);
-  const resetSessionLogDirRpc = useRpc(resetSessionLoggerLogDir);
   const queryClient = useQueryClient();
 
   const [draft, setDraft] = useState("");
@@ -57,10 +42,6 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<"save" | "reset" | "toggle" | null>(null);
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
-  const [sessionDraft, setSessionDraft] = useState("");
-  const [sessionBusy, setSessionBusy] = useState<string | null>(null);
-  const [sessionError, setSessionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!status) return;
@@ -122,79 +103,11 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
     try {
       const updated = await setEnabled({ enabled: next });
       await applyUpdatedStatus(updated);
-      setNotice(updated.enabled ? "Session logging turned on." : "Session logging turned off.");
+      setNotice(updated.enabled ? "Session logging allowed." : "Session logging paused.");
     } catch (caught) {
       setError(describeError(caught));
     } finally {
       setBusy(null);
-    }
-  }
-
-  async function applyUpdatedSessions(updated: { sessions: SessionLoggerSession[] }) {
-    queryClient.setQueryData(LOGGER_SESSIONS_QUERY_KEY, updated);
-    await queryClient.invalidateQueries({ queryKey: LOGGER_QUERY_ROOT });
-  }
-
-  async function handleSessionToggle(session: SessionLoggerSession) {
-    if (sessionBusy !== null) return;
-    setSessionBusy(session.id);
-    setSessionError(null);
-    try {
-      const updated = await setSessionEnabledRpc({ sessionId: session.id, enabled: !session.enabled });
-      await applyUpdatedSessions(updated);
-    } catch (caught) {
-      setSessionError(describeError(caught));
-    } finally {
-      setSessionBusy(null);
-    }
-  }
-
-  async function handleSessionFollowGlobal(sessionId: string) {
-    if (sessionBusy !== null) return;
-    setSessionBusy(sessionId);
-    setSessionError(null);
-    try {
-      const updated = await setSessionEnabledRpc({ sessionId, enabled: null });
-      await applyUpdatedSessions(updated);
-    } catch (caught) {
-      setSessionError(describeError(caught));
-    } finally {
-      setSessionBusy(null);
-    }
-  }
-
-  async function handleSessionDirSave(sessionId: string) {
-    const target = sessionDraft.trim();
-    if (!target) {
-      setSessionError("Enter a folder path.");
-      return;
-    }
-    setSessionBusy(sessionId);
-    setSessionError(null);
-    try {
-      const updated = await setSessionLogDirRpc({ sessionId, logDir: target });
-      await applyUpdatedSessions(updated);
-      setEditingSessionId(null);
-      setSessionDraft("");
-    } catch (caught) {
-      setSessionError(describeError(caught));
-    } finally {
-      setSessionBusy(null);
-    }
-  }
-
-  async function handleSessionDirReset(sessionId: string) {
-    setSessionBusy(sessionId);
-    setSessionError(null);
-    try {
-      const updated = await resetSessionLogDirRpc({ sessionId });
-      await applyUpdatedSessions(updated);
-      setEditingSessionId(null);
-      setSessionDraft("");
-    } catch (caught) {
-      setSessionError(describeError(caught));
-    } finally {
-      setSessionBusy(null);
     }
   }
 
@@ -264,11 +177,11 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
               fontWeight: "600",
             }}
           >
-            {status.enabled ? "Session logging is on" : "Session logging is paused"}
+            {status.enabled ? "Session logging is allowed" : "Session logging is paused"}
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={status.enabled ? "Turn session logging off" : "Turn session logging on"}
+            accessibilityLabel={status.enabled ? "Pause all session logging" : "Allow session logging"}
             disabled={busy !== null}
             onPress={() => {
               void handleToggle();
@@ -298,12 +211,15 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
                 fontWeight: "600",
               }}
             >
-              {busy === "toggle" ? "…" : status.enabled ? "Turn off" : "Turn on"}
+              {busy === "toggle" ? "…" : status.enabled ? "Pause" : "Allow"}
             </Text>
           </Pressable>
         </View>
         <Text style={{ color: colors.foregroundMuted, fontSize, lineHeight: 17 }}>
           {savedSummary}
+        </Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize, lineHeight: 17 }}>
+          Turn logging on or off per session with the Session log pill above each chat composer.
         </Text>
       </View>
 
@@ -413,268 +329,6 @@ export function SessionLoggerSettings({ theme }: PluginSurfaceProps) {
             </Pressable>
           ) : null}
         </View>
-      </View>
-
-      <View style={{ gap: 8 }}>
-        <Text
-          style={{
-            color: colors.foregroundMuted,
-            fontSize: 11,
-            fontWeight: "600",
-            letterSpacing: 0.7,
-          }}
-        >
-          SESSIONS
-        </Text>
-        {sessions.length === 0 ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize }}>
-            {sessionsQuery.isLoading ? "Loading sessions…" : "No sessions yet."}
-          </Text>
-        ) : (
-          sessions.map((session) => {
-            const sessionIsBusy = sessionBusy === session.id;
-            const isEditing = editingSessionId === session.id;
-            const title = session.title?.trim() || `Session ${session.id.slice(0, 8)}`;
-            const meta = [session.id, session.provider, session.workspaceId]
-              .filter((part): part is string => Boolean(part))
-              .join(" · ");
-            const canSaveSessionDir =
-              !sessionIsBusy && sessionBusy === null && sessionDraft.trim().length > 0;
-
-            return (
-              <View
-                key={session.id}
-                style={{
-                  gap: 8,
-                  padding: 12,
-                  borderRadius: 12,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface1,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: session.enabled
-                        ? colors.statusSuccess
-                        : colors.statusWarning,
-                    }}
-                  />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: colors.foreground,
-                        fontSize: fontSizeBase,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {title}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: colors.foregroundMuted, fontSize: 11 }}
-                    >
-                      {meta}
-                    </Text>
-                  </View>
-                  {session.overrideEnabled !== null ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Follow global logging switch"
-                      disabled={sessionBusy !== null}
-                      hitSlop={6}
-                      onPress={() => {
-                        void handleSessionFollowGlobal(session.id);
-                      }}
-                    >
-                      <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "500" }}>
-                        Follow global
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  <Pressable
-                    accessibilityRole="switch"
-                    accessibilityState={{ checked: session.enabled, disabled: sessionIsBusy }}
-                    accessibilityLabel={`${session.enabled ? "Turn off" : "Turn on"} logging for ${title}`}
-                    disabled={sessionBusy !== null}
-                    onPress={() => {
-                      void handleSessionToggle(session);
-                    }}
-                    style={({ pressed }) => ({
-                      alignItems: "center",
-                      justifyContent: "center",
-                      height: 28,
-                      paddingHorizontal: 10,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: session.enabled ? colors.surface2 : colors.accent,
-                      opacity: pressed && sessionBusy === null ? 0.85 : 1,
-                    })}
-                  >
-                    <Text
-                      style={{
-                        color: session.enabled ? colors.foreground : colors.accentForeground,
-                        fontSize,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {sessionIsBusy ? "…" : session.enabled ? "On" : "Off"}
-                    </Text>
-                  </Pressable>
-                </View>
-
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="middle"
-                  style={{ color: colors.foregroundMuted, fontSize: 11 }}
-                >
-                  {session.logDir}
-                </Text>
-
-                {isEditing ? (
-                  <View style={{ gap: 6 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <TextInput
-                        value={sessionDraft}
-                        onChangeText={(text) => {
-                          setSessionDraft(text);
-                          setSessionError(null);
-                        }}
-                        onSubmitEditing={() => {
-                          if (canSaveSessionDir) void handleSessionDirSave(session.id);
-                        }}
-                        placeholder={session.logDir}
-                        placeholderTextColor={colors.foregroundMuted}
-                        selectionColor={colors.accent}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        spellCheck={false}
-                        editable={sessionBusy === null}
-                        accessibilityLabel={`Log folder for ${title}`}
-                        style={{
-                          flex: 1,
-                          height: 36,
-                          paddingHorizontal: 10,
-                          borderRadius: 9,
-                          borderWidth: 1,
-                          borderColor: sessionError ? colors.statusDanger : colors.border,
-                          backgroundColor: colors.surface0,
-                          color: colors.foreground,
-                          fontSize,
-                        }}
-                      />
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Save session log folder"
-                        disabled={!canSaveSessionDir}
-                        onPress={() => {
-                          void handleSessionDirSave(session.id);
-                        }}
-                        style={({ pressed }) => ({
-                          height: 36,
-                          paddingHorizontal: 12,
-                          borderRadius: 9,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          backgroundColor: canSaveSessionDir ? colors.accent : colors.surface2,
-                          opacity: pressed && canSaveSessionDir ? 0.85 : 1,
-                        })}
-                      >
-                        <Text
-                          style={{
-                            color: canSaveSessionDir
-                              ? colors.accentForeground
-                              : colors.foregroundMuted,
-                            fontSize,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {sessionIsBusy ? "…" : "Save"}
-                        </Text>
-                      </Pressable>
-                    </View>
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                      }}
-                    >
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={sessionBusy !== null}
-                        hitSlop={6}
-                        onPress={() => {
-                          setEditingSessionId(null);
-                          setSessionDraft("");
-                          setSessionError(null);
-                        }}
-                      >
-                        <Text style={{ color: colors.foregroundMuted, fontSize, fontWeight: "500" }}>
-                          Cancel
-                        </Text>
-                      </Pressable>
-                      {session.customLogDir ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={sessionBusy !== null}
-                          hitSlop={6}
-                          onPress={() => {
-                            void handleSessionDirReset(session.id);
-                          }}
-                        >
-                          <Text style={{ color: colors.accent, fontSize, fontWeight: "500" }}>
-                            Use default folder
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  </View>
-                ) : (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={sessionBusy !== null}
-                      hitSlop={6}
-                      onPress={() => {
-                        setEditingSessionId(session.id);
-                        setSessionDraft(session.customLogDir || session.logDir);
-                        setSessionError(null);
-                      }}
-                    >
-                      <Text style={{ color: colors.accent, fontSize, fontWeight: "500" }}>
-                        Change folder
-                      </Text>
-                    </Pressable>
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                      {session.customLogDir ? "Custom folder" : "Default folder"}
-                    </Text>
-                  </View>
-                )}
-                {isEditing && sessionError ? (
-                  <Text style={{ color: colors.statusDanger, fontSize }}>{sessionError}</Text>
-                ) : null}
-              </View>
-            );
-          })
-        )}
-        {!editingSessionId && sessionError ? (
-          <Text style={{ color: colors.statusDanger, fontSize }}>{sessionError}</Text>
-        ) : null}
       </View>
     </View>
   );

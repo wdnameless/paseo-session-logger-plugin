@@ -205,12 +205,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setSessionLoggerEnabled, async ({ sessionId, enabled }) => {
     await ready;
     logger.noteSession({ id: sessionId });
-    const next = nextConfigWithSession(sessionId, (override) => {
+    let next = nextConfigWithSession(sessionId, (override) => {
       if (enabled === null) delete override.enabled;
       else override.enabled = enabled;
     });
+    if (enabled === true && next.enabled === false) {
+      next = { ...next, enabled: true };
+    }
     await persistConfig(next);
     currentConfig = next;
+    if (enabled === true && !logger.isEnabled()) {
+      logger.setEnabled(true);
+    }
     await logger.applySessionOverrides(currentConfig.sessions ?? {});
     return sessionsResponse();
   });

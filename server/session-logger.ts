@@ -131,9 +131,9 @@ export class SessionLogger {
     }
   }
 
-  /** A session override wins over the global switch. */
+  /** Session logging is opt-in per session and also requires the master switch. */
   public isSessionEnabled(sessionId: string): boolean {
-    return this.sessionOverrides[sessionId]?.enabled ?? this.enabled;
+    return this.enabled && this.sessionOverrides[sessionId]?.enabled === true;
   }
 
   /** Custom folder chosen for the session, or `<logDir>/<sessionId>` by default. */

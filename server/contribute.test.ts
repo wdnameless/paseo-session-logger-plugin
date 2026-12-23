@@ -57,6 +57,20 @@ function fakePaseo(entriesByAgent: Record<string, unknown[]>) {
   };
 }
 
+function makeAgent(id: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    workspaceId: "ws-1",
+    parentAgentId: null,
+    provider: "opencode",
+    cwd: "C:/work",
+    title: `Title ${id}`,
+    background: false,
+    metadata: {},
+    ...overrides,
+  };
+}
+
 async function readLiveEvents(logDir: string, agentId: string) {
   const raw = await fs.readFile(path.join(logDir, agentId, "live.jsonl"), "utf-8");
   return raw
@@ -91,7 +105,7 @@ describe("paseo-session-logger server entry", () => {
     await fs.rm(hookLogDir, { recursive: true, force: true });
   });
 
-  it("writes a live.jsonl and session.json per session as lifecycle events happen", async () => {
+  it("writes live.jsonl and session.json per enabled session with turn timeline entries", async () => {
     process.env.PASEO_LOG_DIR = hookLogDir;
     const { server, hooks, rpcs, removed } = createFakeServer();
     const dispose = contribute(server);
@@ -110,17 +124,10 @@ describe("paseo-session-logger server entry", () => {
     expect(rpcs.has("logger.set-session-log-dir")).toBe(true);
     expect(rpcs.has("logger.reset-session-log-dir")).toBe(true);
 
-    const agent = {
-      id: "agent-123",
-      workspaceId: "ws-1",
-      parentAgentId: null,
-      provider: "opencode",
+    const agent = makeAgent("agent-123", {
       cwd: "C:/tmp/project",
       title: "Demo agent",
-      background: false,
-      metadata: {},
-    };
-
+    });
     const paseo = fakePaseo({
       "agent-123": [
         {
@@ -150,6 +157,7 @@ describe("paseo-session-logger server entry", () => {
       ],
     });
 
+    await callRpc(rpcs, setSessionLoggerEnabled, { sessionId: "agent-123", enabled: true });
     await hooks.get("agent.create.after")?.({ agent }, {});
     await hooks.get("agent.turn.before")?.({ agent, turnId: "turn-1" }, {});
     await hooks.get("agent.turn.after")?.(
@@ -211,21 +219,13 @@ describe("paseo-session-logger server entry", () => {
 
   it("logs an archive event into the session folder with the archive timestamp", async () => {
     process.env.PASEO_LOG_DIR = hookLogDir;
-    const { server, hooks } = createFakeServer();
+    const { server, hooks, rpcs } = createFakeServer();
     const dispose = contribute(server);
+    await callRpc(rpcs, setSessionLoggerEnabled, { sessionId: "agent-456", enabled: true });
 
     await hooks.get("agent.archive.after")?.(
       {
-        agent: {
-          id: "agent-456",
-          workspaceId: null,
-          parentAgentId: null,
-          provider: "codex",
-          cwd: "/work",
-          title: null,
-          background: false,
-          metadata: {},
-        },
+        agent: makeAgent("agent-456", { workspaceId: null, cwd: "/work", title: null }),
         archivedAt: "2026-12-19T00:00:00.000Z",
       },
       {},
@@ -238,15 +238,13 @@ describe("paseo-session-logger server entry", () => {
       sessionId: "agent-456",
       archivedAt: "2026-12-19T00:00:00.000Z",
     });
-
     const summary = await readSummary(hookLogDir, "agent-456");
     expect(summary.archivedAt).toBe("2026-12-19T00:00:00.000Z");
     expect(summary.eventCount).toBe(1);
-
     await dispose();
   });
 
-  it("reports default status and updates the log folder over RPC", async () => {
+  it("reports default status and updates the global log folder over RPC", async () => {
     delete process.env.PASEO_LOG_DIR;
     process.env.PASEO_HOME = testRoot;
     const { server, hooks, rpcs } = createFakeServer();
@@ -264,28 +262,11 @@ describe("paseo-session-logger server entry", () => {
     expect(updated.logDir).toBe(customDir);
     expect(updated.configuredLogDir).toBe(customDir);
     expect((await fs.stat(customDir)).isDirectory()).toBe(true);
+    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({ logDir: customDir });
 
-    const savedConfig = JSON.parse(await fs.readFile(configFilePath(), "utf-8"));
-    expect(savedConfig).toEqual({ logDir: customDir });
-
-    await hooks.get("agent.close.after")?.(
-      {
-        agent: {
-          id: "agent-777",
-          workspaceId: "ws-9",
-          parentAgentId: null,
-          provider: "opencode",
-          cwd: "C:/work",
-          title: "Custom folder agent",
-          background: false,
-          metadata: {},
-        },
-      },
-      {},
-    );
-    expect(
-      (await fs.stat(path.join(customDir, "agent-777", "live.jsonl"))).isFile(),
-    ).toBe(true);
+    await callRpc(rpcs, setSessionLoggerEnabled, { sessionId: "agent-777", enabled: true });
+    await hooks.get("agent.close.after")?.({ agent: makeAgent("agent-777") }, {});
+    expect((await fs.stat(path.join(customDir, "agent-777", "live.jsonl"))).isFile()).toBe(true);
     expect(await fs.readdir(defaultDir).catch(() => [])).toEqual([]);
 
     const withAgent = await callRpc(rpcs, getLoggerStatus, { agentId: "agent-777" });
@@ -296,8 +277,9 @@ describe("paseo-session-logger server entry", () => {
     expect(reset.logDir).toBe(defaultDir);
     expect(reset.configuredLogDir).toBe("");
     expect(reset.savedCount).toBe(0);
-    await expect(fs.stat(configFilePath())).rejects.toThrow();
-
+    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({
+      sessions: { "agent-777": { enabled: true } },
+    });
     await dispose();
   });
 
@@ -309,7 +291,6 @@ describe("paseo-session-logger server entry", () => {
 
     const customDir = path.join(testRoot, "valid-logs");
     await callRpc(rpcs, setLoggerLogDir, { logDir: customDir });
-
     await expect(
       callRpc(rpcs, setLoggerLogDir, { logDir: "relative/logs" }),
     ).rejects.toThrow(/absolute/i);
@@ -317,58 +298,191 @@ describe("paseo-session-logger server entry", () => {
     const status = await callRpc(rpcs, getLoggerStatus, {});
     expect(status.logDir).toBe(customDir);
     expect(status.configuredLogDir).toBe(customDir);
-
     await dispose();
   });
 
-  it("toggles session logging on and off over RPC and persists the choice", async () => {
+  it("keeps sessions off by default and toggles them per session independently", async () => {
     delete process.env.PASEO_LOG_DIR;
     process.env.PASEO_HOME = testRoot;
     const { server, hooks, rpcs } = createFakeServer();
     const dispose = contribute(server);
-    const agent = {
-      workspaceId: "ws-1",
-      parentAgentId: null,
-      provider: "opencode",
-      cwd: "C:/work",
-      title: null,
-      background: false,
-      metadata: {},
-    };
 
-    const off = await callRpc(rpcs, setLoggerEnabled, { enabled: false });
-    expect(off.enabled).toBe(false);
-    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({ enabled: false });
+    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
+    const agentA = makeAgent("agent-a");
+    const agentB = makeAgent("agent-b");
 
-    const customDir = path.join(testRoot, "toggled-logs");
-    const withDir = await callRpc(rpcs, setLoggerLogDir, { logDir: customDir });
-    expect(withDir.enabled).toBe(false);
-    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({
+    // Nothing is written for a session the user never turned on.
+    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
+    expect(await fs.stat(path.join(defaultDir, "agent-a")).catch(() => null)).toBeNull();
+    const beforeToggle = await callRpc(rpcs, getLoggerSessions, {});
+    expect(beforeToggle.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
+      id: "agent-a",
       enabled: false,
-      logDir: customDir,
+      overrideEnabled: null,
+      hasLog: false,
     });
 
-    await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-off" } }, {});
-    await expect(fs.stat(path.join(customDir, "agent-off"))).rejects.toThrow();
-
-    const on = await callRpc(rpcs, setLoggerEnabled, { enabled: true });
-    expect(on.enabled).toBe(true);
-    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({
+    // Turning this session on writes its own log.
+    const toggledOn = await callRpc(rpcs, setSessionLoggerEnabled, {
+      sessionId: "agent-a",
       enabled: true,
-      logDir: customDir,
+    });
+    expect(toggledOn.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
+      enabled: true,
+      overrideEnabled: true,
+    });
+    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
+    expect((await fs.stat(path.join(defaultDir, "agent-a", "live.jsonl"))).isFile()).toBe(true);
+
+    // Another session that was never toggled stays off.
+    await hooks.get("agent.close.after")?.({ agent: agentB }, {});
+    expect(await fs.stat(path.join(defaultDir, "agent-b")).catch(() => null)).toBeNull();
+
+    // The master switch pauses even the enabled session.
+    await callRpc(rpcs, setLoggerEnabled, { enabled: false });
+    const linesBefore = (await fs.readFile(path.join(defaultDir, "agent-a", "live.jsonl"), "utf-8"))
+      .trim()
+      .split("\n");
+    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
+    const linesAfter = (await fs.readFile(path.join(defaultDir, "agent-a", "live.jsonl"), "utf-8"))
+      .trim()
+      .split("\n");
+    expect(linesAfter).toHaveLength(linesBefore.length);
+
+    // Turning on any session also re-arms the master switch.
+    const bOn = await callRpc(rpcs, setSessionLoggerEnabled, {
+      sessionId: "agent-b",
+      enabled: true,
+    });
+    expect(bOn.sessions.find((s: { id: string }) => s.id === "agent-b")).toMatchObject({
+      enabled: true,
+      overrideEnabled: true,
+    });
+    await hooks.get("agent.close.after")?.({ agent: agentB }, {});
+    expect((await fs.stat(path.join(defaultDir, "agent-b", "live.jsonl"))).isFile()).toBe(true);
+
+    // Turning the session off stops it; clearing the switch keeps it off by default.
+    await callRpc(rpcs, setSessionLoggerEnabled, { sessionId: "agent-a", enabled: false });
+    const countBeforeOff = (
+      await fs.readFile(path.join(defaultDir, "agent-a", "live.jsonl"), "utf-8")
+    )
+      .trim()
+      .split("\n").length;
+    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
+    expect(
+      (await fs.readFile(path.join(defaultDir, "agent-a", "live.jsonl"), "utf-8"))
+        .trim()
+        .split("\n").length,
+    ).toBe(countBeforeOff);
+
+    const cleared = await callRpc(rpcs, setSessionLoggerEnabled, {
+      sessionId: "agent-a",
+      enabled: null,
+    });
+    expect(cleared.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
+      enabled: false,
+      overrideEnabled: null,
     });
 
-    await hooks.get("agent.close.after")?.({ agent: { ...agent, id: "agent-on" } }, {});
-    expect((await fs.stat(path.join(customDir, "agent-on", "live.jsonl"))).isFile()).toBe(true);
+    const savedConfig = JSON.parse(await fs.readFile(configFilePath(), "utf-8"));
+    expect(savedConfig).toEqual({
+      enabled: true,
+      sessions: { "agent-b": { enabled: true } },
+    });
 
     await dispose();
 
     const reloaded = createFakeServer();
     const disposeReloaded = contribute(reloaded.server);
-    const status = await callRpc(reloaded.rpcs, getLoggerStatus, {});
-    expect(status.enabled).toBe(true);
-    expect(status.logDir).toBe(customDir);
+    const sessions = await callRpc(reloaded.rpcs, getLoggerSessions, {});
+    expect(sessions.sessions.find((s: { id: string }) => s.id === "agent-b")).toMatchObject({
+      enabled: true,
+      overrideEnabled: true,
+    });
+    expect(sessions.sessions.find((s: { id: string }) => s.id === "agent-c")).toBeUndefined();
     await disposeReloaded();
+  });
+
+  it("saves an enabled session into its own custom user folder", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const { server, hooks, rpcs } = createFakeServer();
+    const dispose = contribute(server);
+
+    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
+    const customDir = path.join(testRoot, "sessions", "alpha");
+
+    const withDir = await callRpc(rpcs, setSessionLoggerLogDir, {
+      sessionId: "agent-a",
+      logDir: customDir,
+    });
+    expect(withDir.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
+      logDir: customDir,
+      customLogDir: customDir,
+      enabled: false,
+    });
+
+    await hooks.get("agent.close.after")?.({ agent: makeAgent("agent-a") }, {});
+    expect(await fs.stat(path.join(customDir, "live.jsonl")).catch(() => null)).toBeNull();
+
+    await callRpc(rpcs, setSessionLoggerEnabled, { sessionId: "agent-a", enabled: true });
+    await hooks.get("agent.close.after")?.({ agent: makeAgent("agent-a") }, {});
+    expect((await fs.stat(path.join(customDir, "live.jsonl"))).isFile()).toBe(true);
+    expect(await fs.stat(path.join(defaultDir, "agent-a")).catch(() => null)).toBeNull();
+
+    const listed = await callRpc(rpcs, getLoggerSessions, {});
+    expect(listed.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
+      enabled: true,
+      overrideEnabled: true,
+      logDir: customDir,
+      customLogDir: customDir,
+      hasLog: true,
+    });
+    await dispose();
+
+    // Custom folder + personal switch survive a reload.
+    const reloaded = createFakeServer();
+    const disposeReloaded = contribute(reloaded.server);
+    const sessions = await callRpc(reloaded.rpcs, getLoggerSessions, {});
+    expect(
+      sessions.sessions.find((s: { id: string }) => s.id === "agent-a"),
+    ).toMatchObject({ customLogDir: customDir, logDir: customDir, enabled: true });
+
+    const resetFolder = await callRpc(reloaded.rpcs, resetSessionLoggerLogDir, {
+      sessionId: "agent-a",
+    });
+    expect(
+      resetFolder.sessions.find((s: { id: string }) => s.id === "agent-a"),
+    ).toMatchObject({
+      customLogDir: null,
+      logDir: path.join(defaultDir, "agent-a"),
+      enabled: true,
+    });
+    await disposeReloaded();
+  });
+
+  it("rejects a session folder that collides with the shared or another session folder", async () => {
+    delete process.env.PASEO_LOG_DIR;
+    process.env.PASEO_HOME = testRoot;
+    const { server, rpcs } = createFakeServer();
+    const dispose = contribute(server);
+
+    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
+    await expect(
+      callRpc(rpcs, setSessionLoggerLogDir, { sessionId: "agent-a", logDir: defaultDir }),
+    ).rejects.toThrow(/dedicated folder|shared log folder/i);
+
+    const customDir = path.join(testRoot, "sessions", "alpha");
+    await callRpc(rpcs, setSessionLoggerLogDir, { sessionId: "agent-a", logDir: customDir });
+    await expect(
+      callRpc(rpcs, setSessionLoggerLogDir, { sessionId: "agent-b", logDir: customDir }),
+    ).rejects.toThrow(/already used by session agent-a/i);
+
+    const unsafeDir = path.join(path.dirname(process.execPath), "session-logs-test");
+    await expect(
+      callRpc(rpcs, setSessionLoggerLogDir, { sessionId: "agent-b", logDir: unsafeDir }),
+    ).rejects.toThrow(/outside the Paseo app folder/i);
+    await dispose();
   });
 
   it("rejects log folders inside the Paseo app directory", async () => {
@@ -385,7 +499,6 @@ describe("paseo-session-logger server entry", () => {
     const status = await callRpc(rpcs, getLoggerStatus, {});
     expect(status.configuredLogDir).toBe("");
     expect(status.logDir).not.toBe(unsafeDir);
-
     await dispose();
   });
 
@@ -404,192 +517,10 @@ describe("paseo-session-logger server entry", () => {
     expect(status.configuredLogDir).toBe("");
     expect((await fs.stat(defaultDir)).isDirectory()).toBe(true);
     expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toEqual({ enabled: true });
-
     await dispose();
   });
 
-  it("supports per-session switches and custom session folders independent of global status", async () => {
-    delete process.env.PASEO_LOG_DIR;
-    process.env.PASEO_HOME = testRoot;
-    const { server, hooks, rpcs } = createFakeServer();
-    const dispose = contribute(server);
-
-    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
-    const agentA = {
-      id: "agent-a",
-      workspaceId: "ws-a",
-      parentAgentId: null,
-      provider: "opencode",
-      cwd: "C:/work/a",
-      title: "Agent A",
-      background: false,
-      metadata: {},
-    };
-    const agentB = {
-      id: "agent-b",
-      workspaceId: "ws-b",
-      parentAgentId: null,
-      provider: "codex",
-      cwd: "C:/work/b",
-      title: "Agent B",
-      background: false,
-      metadata: {},
-    };
-
-    await callRpc(rpcs, setLoggerEnabled, { enabled: false });
-    const globalOff = await callRpc(rpcs, getLoggerStatus, {});
-    expect(globalOff.enabled).toBe(false);
-
-    const customDir = path.join(testRoot, "sessions", "alpha");
-    const withAOverride = await callRpc(rpcs, setSessionLoggerEnabled, {
-      sessionId: "agent-a",
-      enabled: true,
-    });
-    expect(withAOverride.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
-      id: "agent-a",
-      enabled: true,
-      overrideEnabled: true,
-    });
-
-    const withCustomDir = await callRpc(rpcs, setSessionLoggerLogDir, {
-      sessionId: "agent-a",
-      logDir: customDir,
-    });
-    expect(withCustomDir.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
-      logDir: customDir,
-      customLogDir: customDir,
-    });
-    expect(JSON.parse(await fs.readFile(configFilePath(), "utf-8"))).toMatchObject({
-      enabled: false,
-      sessions: {
-        "agent-a": { enabled: true, logDir: customDir },
-      },
-    });
-
-    // Global is off: agent-a logs because its personal switch is on, agent-b does not.
-    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
-    await hooks.get("agent.close.after")?.({ agent: agentB }, {});
-    expect((await fs.stat(path.join(customDir, "live.jsonl"))).isFile()).toBe(true);
-    expect(await fs.stat(path.join(defaultDir, "agent-a")).catch(() => null)).toBeNull();
-    expect(await fs.stat(path.join(defaultDir, "agent-b")).catch(() => null)).toBeNull();
-
-    const sessions = await callRpc(rpcs, getLoggerSessions, {});
-    const listedA = sessions.sessions.find((s: { id: string }) => s.id === "agent-a");
-    const listedB = sessions.sessions.find((s: { id: string }) => s.id === "agent-b");
-    expect(listedA).toMatchObject({
-      id: "agent-a",
-      enabled: true,
-      overrideEnabled: true,
-      hasLog: true,
-      title: "Agent A",
-    });
-    expect(listedB).toMatchObject({
-      id: "agent-b",
-      enabled: false,
-      overrideEnabled: null,
-      hasLog: false,
-      title: "Agent B",
-    });
-
-    // Global back on: agent-b follows it, agent-a keeps its custom folder.
-    await callRpc(rpcs, setLoggerEnabled, { enabled: true });
-    await hooks.get("agent.close.after")?.({ agent: agentB }, {});
-    expect((await fs.stat(path.join(defaultDir, "agent-b", "live.jsonl"))).isFile()).toBe(true);
-
-    // Personal switch off beats the global on.
-    const aOff = await callRpc(rpcs, setSessionLoggerEnabled, {
-      sessionId: "agent-a",
-      enabled: false,
-    });
-    expect(aOff.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
-      enabled: false,
-      overrideEnabled: false,
-    });
-    const beforeLines = (await fs.readFile(path.join(customDir, "live.jsonl"), "utf-8"))
-      .trim()
-      .split("\n");
-    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
-    const afterLines = (await fs.readFile(path.join(customDir, "live.jsonl"), "utf-8"))
-      .trim()
-      .split("\n");
-    expect(afterLines).toHaveLength(beforeLines.length);
-
-    // Back to following the global switch.
-    const aFollow = await callRpc(rpcs, setSessionLoggerEnabled, {
-      sessionId: "agent-a",
-      enabled: null,
-    });
-    expect(aFollow.sessions.find((s: { id: string }) => s.id === "agent-a")).toMatchObject({
-      enabled: true,
-      overrideEnabled: null,
-    });
-    await hooks.get("agent.close.after")?.({ agent: agentA }, {});
-    const followedLines = (await fs.readFile(path.join(customDir, "live.jsonl"), "utf-8"))
-      .trim()
-      .split("\n");
-    expect(followedLines).toHaveLength(beforeLines.length + 1);
-
-    await dispose();
-
-    // Custom folder assignment survives reload.
-    const reloaded = createFakeServer();
-    const disposeReloaded = contribute(reloaded.server);
-    const reloadedSessions = await callRpc(reloaded.rpcs, getLoggerSessions, {});
-    expect(
-      reloadedSessions.sessions.find((s: { id: string }) => s.id === "agent-a"),
-    ).toMatchObject({ customLogDir: customDir, logDir: customDir });
-
-    const resetSession = await callRpc(reloaded.rpcs, resetSessionLoggerLogDir, {
-      sessionId: "agent-a",
-    });
-    expect(
-      resetSession.sessions.find((s: { id: string }) => s.id === "agent-a"),
-    ).toMatchObject({
-      customLogDir: null,
-      logDir: path.join(defaultDir, "agent-a"),
-    });
-
-    await disposeReloaded();
-  });
-
-  it("rejects a session folder that collides with the shared or another session folder", async () => {
-    delete process.env.PASEO_LOG_DIR;
-    process.env.PASEO_HOME = testRoot;
-    const { server, rpcs } = createFakeServer();
-    const dispose = contribute(server);
-
-    const defaultDir = path.join(testRoot, "plugin-data", "paseo-session-logger", "session-logs");
-    await expect(
-      callRpc(rpcs, setSessionLoggerLogDir, {
-        sessionId: "agent-a",
-        logDir: defaultDir,
-      }),
-    ).rejects.toThrow(/dedicated folder|shared log folder/i);
-
-    const customDir = path.join(testRoot, "sessions", "alpha");
-    await callRpc(rpcs, setSessionLoggerLogDir, {
-      sessionId: "agent-a",
-      logDir: customDir,
-    });
-    await expect(
-      callRpc(rpcs, setSessionLoggerLogDir, {
-        sessionId: "agent-b",
-        logDir: customDir,
-      }),
-    ).rejects.toThrow(/already used by session agent-a/i);
-
-    const unsafeDir = path.join(path.dirname(process.execPath), "session-logs-test");
-    await expect(
-      callRpc(rpcs, setSessionLoggerLogDir, {
-        sessionId: "agent-b",
-        logDir: unsafeDir,
-      }),
-    ).rejects.toThrow(/outside the Paseo app folder/i);
-
-    await dispose();
-  });
-
-  it("persists the log folder across plugin reloads", async () => {
+  it("persists the global log folder across plugin reloads", async () => {
     delete process.env.PASEO_LOG_DIR;
     process.env.PASEO_HOME = testRoot;
     const customDir = path.join(testRoot, "persisted-logs");

@@ -123,7 +123,7 @@ describe("SessionLogger", () => {
   });
 
   it("appends live.jsonl events and session.json summary in a folder per session", async () => {
-    const logger = new SessionLogger();
+    const logger = new SessionLogger({ sessions: { "agent-live": { enabled: true } } });
     await logger.activate();
     const agent = {
       id: "agent-live",
@@ -188,7 +188,15 @@ describe("SessionLogger", () => {
   });
 
   it("rotates session folders when rotation is enabled", async () => {
-    const logger = new SessionLogger({ rotateLogs: true, maxLogFiles: 2 });
+    const logger = new SessionLogger({
+      rotateLogs: true,
+      maxLogFiles: 2,
+      sessions: {
+        "folder-1": { enabled: true },
+        "folder-2": { enabled: true },
+        "folder-3": { enabled: true },
+      },
+    });
     await logger.activate();
 
     for (let i = 1; i <= 3; i++) {
@@ -204,85 +212,92 @@ describe("SessionLogger", () => {
     expect(logger.getStatus().savedCount).toBe(2);
   });
 
-  it("routes sessions to custom folders and honors per-session switches over the global one", async () => {
+  it("keeps sessions off by default and routes enabled sessions to custom folders", async () => {
     const customDir = path.join(process.cwd(), "test-session-logs-custom");
     await fs.rm(customDir, { recursive: true, force: true });
     try {
-      const logger = new SessionLogger();
+      const agentCustom = {
+        id: "agent-custom",
+        workspaceId: "ws-2",
+        title: "Custom",
+        provider: "codex",
+      };
+      const logger = new SessionLogger({
+        sessions: { "agent-custom": { logDir: customDir } },
+      });
       await logger.activate();
+
+      // Default for every session is off until switched on.
+      await logger.recordSessionEvent(
+        { id: "agent-default", workspaceId: "ws-1" },
+        "agent.create",
+      );
+      await logger.recordSessionEvent(agentCustom, "agent.create");
+      expect(await fs.stat(path.join(testLogDir, "agent-default")).catch(() => null)).toBeNull();
+      expect(await fs.stat(customDir).catch(() => null)).toBeNull();
+
       await logger.applySessionOverrides({
         "agent-off": { enabled: false },
-        "agent-custom": { logDir: customDir },
+        "agent-custom": { enabled: true, logDir: customDir },
       });
-
       await logger.recordSessionEvent(
         { id: "agent-off", workspaceId: "ws-1", title: "Off", provider: "opencode" },
         "agent.create",
       );
       expect(await fs.stat(path.join(testLogDir, "agent-off")).catch(() => null)).toBeNull();
 
-      await logger.recordSessionEvent(
-        { id: "agent-custom", workspaceId: "ws-2", title: "Custom", provider: "codex" },
-        "agent.create",
-      );
+      await logger.recordSessionEvent(agentCustom, "agent.create");
       const customLive = path.join(customDir, "live.jsonl");
       expect((await fs.stat(customLive)).isFile()).toBe(true);
       expect(await fs.stat(path.join(testLogDir, "agent-custom")).catch(() => null)).toBeNull();
       const summary = JSON.parse(await fs.readFile(path.join(customDir, "session.json"), "utf-8"));
       expect(summary).toMatchObject({ id: "agent-custom", directory: customDir, title: "Custom" });
 
-      // Global off: only sessions with an explicit personal on switch keep logging.
-      await logger.applySessionOverrides({
-        "agent-off": { enabled: false },
-        "agent-custom": { enabled: true, logDir: customDir },
-      });
+      // The master switch pauses even enabled sessions.
       logger.setEnabled(false);
-      await logger.recordSessionEvent({ id: "agent-default", workspaceId: "ws-1" }, "agent.create");
-      await logger.recordSessionEvent({ id: "agent-custom", workspaceId: "ws-2" }, "agent.close");
-      expect(await fs.stat(path.join(testLogDir, "agent-default")).catch(() => null)).toBeNull();
-      const liveLines = (await fs.readFile(customLive, "utf-8"))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
-      expect(liveLines.map((entry) => entry.type)).toEqual(["agent.create", "agent.close"]);
-
-      // Personal off beats global on.
-      logger.setEnabled(true);
-      await logger.applySessionOverrides({
-        "agent-off": { enabled: false },
-        "agent-custom": { enabled: false, logDir: customDir },
-      });
-      await logger.recordSessionEvent({ id: "agent-custom", workspaceId: "ws-2" }, "agent.turn.before");
-      expect((await fs.readFile(customLive, "utf-8")).trim().split("\n")).toHaveLength(2);
-
-      const sessions = logger.listSessions();
-      expect(sessions.find((session) => session.id === "agent-custom")).toMatchObject({
-        id: "agent-custom",
+      const beforeLines = (await fs.readFile(customLive, "utf-8")).trim().split("\n");
+      await logger.recordSessionEvent(agentCustom, "agent.close");
+      const afterLines = (await fs.readFile(customLive, "utf-8")).trim().split("\n");
+      expect(afterLines).toHaveLength(beforeLines.length);
+      expect(logger.listSessions().find((s) => s.id === "agent-custom")).toMatchObject({
         enabled: false,
-        overrideEnabled: false,
+        overrideEnabled: true,
         logDir: customDir,
         customLogDir: customDir,
         hasLog: true,
       });
+
+      // Master back on: the enabled session logs, off/default sessions stay off.
+      logger.setEnabled(true);
+      await logger.recordSessionEvent(agentCustom, "agent.close");
+      expect((await fs.readFile(customLive, "utf-8")).trim().split("\n")).toHaveLength(
+        beforeLines.length + 1,
+      );
+      await logger.recordSessionEvent({ id: "agent-default", workspaceId: "ws-1" }, "agent.close");
+      expect(await fs.stat(path.join(testLogDir, "agent-default")).catch(() => null)).toBeNull();
+
+      const sessions = logger.listSessions();
       expect(sessions.find((session) => session.id === "agent-off")).toMatchObject({
         enabled: false,
         overrideEnabled: false,
         hasLog: false,
       });
       expect(sessions.find((session) => session.id === "agent-default")).toMatchObject({
-        enabled: true,
+        enabled: false,
         overrideEnabled: null,
         hasLog: false,
       });
 
       const reloaded = new SessionLogger({
-        sessions: { "agent-custom": { enabled: false, logDir: customDir } },
+        sessions: { "agent-custom": { enabled: true, logDir: customDir } },
       });
       await reloaded.activate();
       const status = reloaded.getStatus("agent-custom");
       expect(status.savedCount).toBe(1);
       expect(status.savedByWorkspace).toEqual({ "ws-2": 1 });
       expect(status.session?.file).toBe(customLive);
+      expect(reloaded.isSessionEnabled("agent-custom")).toBe(true);
+      expect(reloaded.isSessionEnabled("agent-never-toggled")).toBe(false);
     } finally {
       await fs.rm(customDir, { recursive: true, force: true });
     }

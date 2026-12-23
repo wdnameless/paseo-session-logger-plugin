@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SessionLoggerSettings } from "./client/session-logger-settings.js";
 import { SessionLoggerSidebarToggle } from "./client/session-logger-sidebar-toggle.js";
+import { SessionLogPill } from "./client/session-log-pill.js";
 import { WorkspaceLogBadge } from "./client/workspace-log-badge.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -43,6 +44,16 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
   );
+
+  if (typeof client.addComposerPillItem === "function") {
+    cleanups.push(
+      client.addComposerPillItem({
+        id: "session-log-toggle",
+        title: "Session Logger",
+        Component: SessionLogPill,
+      }),
+    );
+  }
 
   if (typeof client.addWorkspaceRowBadgeItem === "function") {
     cleanups.push(
