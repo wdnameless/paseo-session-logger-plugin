@@ -6,6 +6,18 @@ export function WorkspaceLogBadge({ workspaceId }: PluginWorkspaceRowBadgeItemPr
   const { data: status } = useLoggerStatus();
   if (!status) return null;
 
+  const count = status.savedByWorkspace[workspaceId] ?? 0;
+  if (count > 0) {
+    return (
+      <WorkspaceRowBadge
+        icon="FileText"
+        label={String(count)}
+        tone="muted"
+        accessibilityLabel={`${count} saved session${count === 1 ? "" : "s"} logged`}
+      />
+    );
+  }
+
   if (!status.enabled) {
     return (
       <WorkspaceRowBadge
@@ -16,15 +28,5 @@ export function WorkspaceLogBadge({ workspaceId }: PluginWorkspaceRowBadgeItemPr
     );
   }
 
-  const count = status.savedByWorkspace[workspaceId] ?? 0;
-  if (count === 0) return null;
-
-  return (
-    <WorkspaceRowBadge
-      icon="FileText"
-      label={String(count)}
-      tone="muted"
-      accessibilityLabel={`${count} saved session${count === 1 ? "" : "s"} logged`}
-    />
-  );
+  return null;
 }

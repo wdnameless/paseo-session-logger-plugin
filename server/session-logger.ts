@@ -1,11 +1,16 @@
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import type { SessionLoggerStatus } from "../shared/session-logger.js";
+import type { SessionLoggerSession, SessionLoggerStatus } from "../shared/session-logger.js";
 
 export interface SessionLoggerLog {
   info(message: string): void;
   error(message: string, error?: unknown): void;
+}
+
+export interface SessionOverride {
+  enabled?: boolean;
+  logDir?: string;
 }
 
 export interface PaseoSessionLoggerConfig {
@@ -13,6 +18,7 @@ export interface PaseoSessionLoggerConfig {
   rotateLogs?: boolean;
   maxLogFiles?: number;
   enabled?: boolean;
+  sessions?: Record<string, SessionOverride>;
   logger?: SessionLoggerLog;
 }
 
@@ -26,6 +32,18 @@ interface SessionLogRecord {
   workspaceId: string | null;
   savedAt: string;
   file: string;
+  title?: string | null;
+  provider?: string | null;
+  cwd?: string | null;
+}
+
+interface KnownSessionMeta {
+  id: string;
+  title: string | null;
+  workspaceId: string | null;
+  provider: string | null;
+  cwd: string | null;
+  lastSeenAt: string;
 }
 
 const DEFAULT_MAX_LOG_FILES = 10;
@@ -68,6 +86,8 @@ export class SessionLogger {
   private rotateLogs: boolean;
   private maxLogFiles: number;
   private records: SessionLogRecord[] = [];
+  private sessionOverrides: Record<string, SessionOverride> = {};
+  private sessionMeta = new Map<string, KnownSessionMeta>();
   private writeQueues = new Map<string, Promise<void>>();
 
   constructor(config: PaseoSessionLoggerConfig = {}) {
@@ -75,6 +95,7 @@ export class SessionLogger {
     this.enabled = config.enabled ?? true;
     this.rotateLogs = config.rotateLogs ?? false;
     this.maxLogFiles = config.maxLogFiles ?? DEFAULT_MAX_LOG_FILES;
+    this.sessionOverrides = config.sessions ? { ...config.sessions } : {};
     this.logger = config.logger ?? consoleLogger;
   }
 
@@ -96,6 +117,57 @@ export class SessionLogger {
     this.logger.info(`Log rotation ${rotate ? "enabled" : "disabled"}`);
   }
 
+  /** Replaces per-session overrides and rescans when any custom folder changed. */
+  public async applySessionOverrides(overrides: Record<string, SessionOverride>): Promise<void> {
+    const dirsOf = (value: Record<string, SessionOverride>) =>
+      Object.values(value)
+        .map((override) => override.logDir ?? "")
+        .sort()
+        .join("|");
+    const previousDirs = dirsOf(this.sessionOverrides);
+    this.sessionOverrides = { ...overrides };
+    if (dirsOf(this.sessionOverrides) !== previousDirs) {
+      await this.refreshRecords();
+    }
+  }
+
+  /** A session override wins over the global switch. */
+  public isSessionEnabled(sessionId: string): boolean {
+    return this.sessionOverrides[sessionId]?.enabled ?? this.enabled;
+  }
+
+  /** Custom folder chosen for the session, or `<logDir>/<sessionId>` by default. */
+  public getSessionLogDir(sessionId: string): string {
+    return this.sessionOverrides[sessionId]?.logDir ?? path.join(this.logDir, sanitizeFilePart(sessionId));
+  }
+
+  /** Remembers session metadata even while logging for that session is off. */
+  public noteSession(session: LoggedSession): void {
+    const existing = this.sessionMeta.get(session.id);
+    const text = (key: string): string | null => {
+      const value = session[key];
+      return typeof value === "string" && value.length > 0 ? value : null;
+    };
+    this.sessionMeta.set(session.id, {
+      id: session.id,
+      title: text("title") ?? existing?.title ?? null,
+      workspaceId: text("workspaceId") ?? existing?.workspaceId ?? null,
+      provider: text("provider") ?? existing?.provider ?? null,
+      cwd: text("cwd") ?? existing?.cwd ?? null,
+      lastSeenAt: new Date().toISOString(),
+    });
+  }
+
+  public listSessions(): SessionLoggerSession[] {
+    const ids = new Set<string>();
+    for (const record of this.records) ids.add(record.id);
+    for (const id of this.sessionMeta.keys()) ids.add(id);
+    for (const id of Object.keys(this.sessionOverrides)) ids.add(id);
+    return [...ids]
+      .map((id) => this.buildSessionSummary(id))
+      .sort((a, b) => (b.savedAt ?? "").localeCompare(a.savedAt ?? ""));
+  }
+
   /** Switches the destination folder at runtime, e.g. after a settings RPC. */
   async useLogDir(logDir: string): Promise<void> {
     this.logDir = logDir;
@@ -111,16 +183,17 @@ export class SessionLogger {
 
   /**
    * Appends one JSON line to the session's live.jsonl and refreshes its
-   * session.json summary. Each session gets its own folder, and every write
-   * is flushed immediately so another agent can tail the log while the
-   * session is still running.
+   * session.json summary. Each session gets its own folder (or a custom
+   * user-chosen folder), and every write is flushed immediately so another
+   * agent can tail the log while the session is still running.
    */
   public recordSessionEvent(
     session: LoggedSession,
     event: string,
     details: Record<string, unknown> = {},
   ): Promise<void> {
-    if (!this.enabled) {
+    this.noteSession(session);
+    if (!this.isSessionEnabled(session.id)) {
       this.logger.info(`Session ${session.id} event ${event} skipped (disabled)`);
       return Promise.resolve();
     }
@@ -203,12 +276,36 @@ export class SessionLogger {
     };
   }
 
+  private buildSessionSummary(sessionId: string): SessionLoggerSession {
+    const meta = this.sessionMeta.get(sessionId);
+    const record = [...this.records]
+      .filter((entry) => entry.id === sessionId)
+      .sort((a, b) => a.savedAt.localeCompare(b.savedAt))
+      .at(-1);
+    const override = this.sessionOverrides[sessionId] ?? {};
+    const logDir = this.getSessionLogDir(sessionId);
+    return {
+      id: sessionId,
+      title: meta?.title ?? record?.title ?? null,
+      workspaceId: meta?.workspaceId ?? record?.workspaceId ?? null,
+      provider: meta?.provider ?? record?.provider ?? null,
+      cwd: meta?.cwd ?? record?.cwd ?? null,
+      enabled: this.isSessionEnabled(sessionId),
+      overrideEnabled: override.enabled ?? null,
+      logDir,
+      customLogDir: override.logDir ?? null,
+      liveLogFile: path.join(logDir, LIVE_LOG_FILE),
+      savedAt: record?.savedAt ?? null,
+      hasLog: Boolean(record),
+    };
+  }
+
   private async writeSessionEvent(
     session: LoggedSession,
     event: string,
     details: Record<string, unknown>,
   ): Promise<void> {
-    const sessionDir = path.join(this.logDir, sanitizeFilePart(session.id));
+    const sessionDir = this.getSessionLogDir(session.id);
     const liveFile = path.join(sessionDir, LIVE_LOG_FILE);
     const summaryFile = path.join(sessionDir, SUMMARY_FILE);
     const at = new Date().toISOString();
@@ -242,6 +339,7 @@ export class SessionLogger {
       lastEvent: event,
       eventCount: previousCount + 1,
       liveLog: LIVE_LOG_FILE,
+      directory: sessionDir,
     };
     if (event === "agent.turn.after") {
       summary.lastTurnId = details.turnId ?? null;
@@ -258,6 +356,9 @@ export class SessionLogger {
       workspaceId: typeof session.workspaceId === "string" ? session.workspaceId : null,
       savedAt: at,
       file: liveFile,
+      title: typeof session.title === "string" ? session.title : null,
+      provider: typeof session.provider === "string" ? session.provider : null,
+      cwd: typeof session.cwd === "string" ? session.cwd : null,
     });
     this.logger.info(`Session ${session.id} event ${event} -> ${liveFile}`);
     await this.rotateLogsIfNeeded();
@@ -283,7 +384,7 @@ export class SessionLogger {
     await fs.writeFile(temp, content, "utf-8");
     try {
       await fs.rename(temp, target);
-    } catch (error) {
+    } catch {
       await fs.rm(temp, { force: true });
       await fs.writeFile(target, content, "utf-8");
     }
@@ -300,33 +401,48 @@ export class SessionLogger {
     }
   }
 
+  private async readSessionFolder(dirPath: string): Promise<SessionLogRecord | null> {
+    const summaryPath = path.join(dirPath, SUMMARY_FILE);
+    try {
+      const [raw, stats] = await Promise.all([
+        fs.readFile(summaryPath, "utf-8"),
+        fs.stat(summaryPath),
+      ]);
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.id !== "string") return null;
+      return {
+        id: record.id,
+        workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : null,
+        savedAt: new Date(stats.mtimeMs).toISOString(),
+        file: path.join(dirPath, LIVE_LOG_FILE),
+        title: typeof record.title === "string" ? record.title : null,
+        provider: typeof record.provider === "string" ? record.provider : null,
+        cwd: typeof record.cwd === "string" ? record.cwd : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private async refreshRecords(): Promise<void> {
+    const records: SessionLogRecord[] = [];
+    const scannedSummaries = new Set<string>();
+    const scanFolder = async (dirPath: string) => {
+      const key = path.resolve(path.join(dirPath, SUMMARY_FILE)).toLowerCase();
+      if (scannedSummaries.has(key)) return;
+      scannedSummaries.add(key);
+      const record = await this.readSessionFolder(dirPath);
+      if (record) records.push(record);
+    };
+
     try {
       const entries = await fs.readdir(this.logDir, { withFileTypes: true });
-      const records: SessionLogRecord[] = [];
       for (const entry of entries) {
         const entryPath = path.join(this.logDir, entry.name);
         if (entry.isDirectory()) {
-          const summaryPath = path.join(entryPath, SUMMARY_FILE);
-          try {
-            const [raw, stats] = await Promise.all([
-              fs.readFile(summaryPath, "utf-8"),
-              fs.stat(summaryPath),
-            ]);
-            const parsed: unknown = JSON.parse(raw);
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-            const id = (parsed as { id?: unknown }).id;
-            if (typeof id !== "string") continue;
-            const workspaceId = (parsed as { workspaceId?: unknown }).workspaceId;
-            records.push({
-              id,
-              workspaceId: typeof workspaceId === "string" ? workspaceId : null,
-              savedAt: new Date(stats.mtimeMs).toISOString(),
-              file: path.join(entryPath, LIVE_LOG_FILE),
-            });
-          } catch {
-            // Ignore folders that are not session log folders.
-          }
+          await scanFolder(entryPath);
           continue;
         }
         if (!entry.isFile() || !entry.name.startsWith("session-") || !entry.name.endsWith(".json")) {
@@ -339,26 +455,32 @@ export class SessionLogger {
           ]);
           const parsed: unknown = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-          const id = (parsed as { id?: unknown }).id;
-          if (typeof id !== "string") continue;
-          const workspaceId = (parsed as { workspaceId?: unknown }).workspaceId;
+          const legacy = parsed as Record<string, unknown>;
+          if (typeof legacy.id !== "string") continue;
           records.push({
-            id,
-            workspaceId: typeof workspaceId === "string" ? workspaceId : null,
+            id: legacy.id,
+            workspaceId: typeof legacy.workspaceId === "string" ? legacy.workspaceId : null,
             savedAt: new Date(stats.mtimeMs).toISOString(),
             file: entryPath,
+            title: typeof legacy.title === "string" ? legacy.title : null,
+            provider: typeof legacy.provider === "string" ? legacy.provider : null,
+            cwd: typeof legacy.cwd === "string" ? legacy.cwd : null,
           });
         } catch {
           // Ignore unreadable or malformed legacy log files.
         }
       }
-      this.records = dedupeRecords(records);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         this.logger.error("Failed to read log directory", error);
       }
-      this.records = [];
     }
+
+    for (const override of Object.values(this.sessionOverrides)) {
+      if (override.logDir) await scanFolder(override.logDir);
+    }
+
+    this.records = dedupeRecords(records);
   }
 
   private async rotateLogsIfNeeded(): Promise<void> {
