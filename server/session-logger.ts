@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { SessionLoggerSession, SessionLoggerStatus } from "../shared/session-logger.js";
+import { buildTranscriptMarkdown, extractTranscriptTurns } from "./transcript.js";
 
 export interface SessionLoggerLog {
   info(message: string): void;
@@ -50,6 +51,7 @@ const DEFAULT_MAX_LOG_FILES = 10;
 const LOG_PREFIX = "[paseo-session-logger]";
 const LIVE_LOG_FILE = "live.jsonl";
 const SUMMARY_FILE = "session.json";
+const TRANSCRIPT_FILE = "transcript.md";
 
 const consoleLogger: SessionLoggerLog = {
   info: (message) => console.log(`${LOG_PREFIX} ${message}`),
@@ -241,6 +243,7 @@ export class SessionLogger {
       }
       if (changed) {
         await this.migrateSessionFolders();
+        await this.ensureTranscripts();
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -264,12 +267,14 @@ export class SessionLogger {
     this.logger.info(`Log directory set to ${logDir}`);
     await this.refreshRecords();
     await this.migrateSessionFolders();
+    await this.ensureTranscripts();
   }
 
   async activate(): Promise<void> {
     await fs.mkdir(this.logDir, { recursive: true });
     await this.refreshRecords();
     await this.migrateSessionFolders();
+    await this.ensureTranscripts();
     this.logger.info(`PaseoSessionLogger activated. Logging to ${this.logDir}`);
   }
 
@@ -625,15 +630,24 @@ export class SessionLogger {
     };
     await fs.appendFile(liveFile, `${JSON.stringify(line)}\n`, "utf-8");
 
+    const sessionForSummary: Record<string, unknown> = { ...session };
+    if (typeof sessionForSummary.title !== "string" || !sessionForSummary.title.trim()) {
+      const existingTitle =
+        typeof existingSummary?.title === "string" ? existingSummary.title.trim() : "";
+      const knownTitle = this.sessionMeta.get(session.id)?.title?.trim() ?? "";
+      if (existingTitle) sessionForSummary.title = existingTitle;
+      else if (knownTitle) sessionForSummary.title = knownTitle;
+    }
     const summary: Record<string, unknown> = {
       ...existingSummary,
-      ...session,
+      ...sessionForSummary,
       id: session.id,
       firstSeenAt,
       updatedAt: at,
       lastEvent: event,
       eventCount: previousCount + 1,
       liveLog: LIVE_LOG_FILE,
+      transcript: TRANSCRIPT_FILE,
       directory: sessionDir,
     };
     if (event === "agent.turn.after") {
@@ -646,6 +660,17 @@ export class SessionLogger {
     }
     await this.writeFileAtomic(summaryFile, `${JSON.stringify(summary, null, 2)}\n`);
 
+    const transcriptPath = path.join(sessionDir, TRANSCRIPT_FILE);
+    if (event === "agent.turn.after") {
+      await this.rebuildTranscript(sessionDir, summary);
+    } else {
+      try {
+        await fs.access(transcriptPath);
+      } catch {
+        await this.rebuildTranscript(sessionDir, summary);
+      }
+    }
+
     this.upsertRecord({
       id: session.id,
       workspaceId: typeof session.workspaceId === "string" ? session.workspaceId : null,
@@ -657,6 +682,111 @@ export class SessionLogger {
     });
     this.logger.info(`Session ${session.id} event ${event} -> ${liveFile}`);
     await this.rotateLogsIfNeeded();
+  }
+
+  private transcriptTitle(summary: Record<string, unknown>, sessionDir: string): string {
+    const direct = typeof summary.title === "string" ? summary.title.trim() : "";
+    if (direct) return direct.replace(/\s+/g, " ");
+    const id = typeof summary.id === "string" ? summary.id : "";
+    const metaTitle = id ? this.sessionMeta.get(id)?.title?.trim() ?? "" : "";
+    if (metaTitle) return metaTitle.replace(/\s+/g, " ");
+    const folderName = path.basename(sessionDir).trim();
+    return folderName || "Untitled session";
+  }
+
+  private summaryForTranscript(
+    summary: Record<string, unknown>,
+    sessionDir: string,
+  ): Record<string, unknown> {
+    const title = this.transcriptTitle(summary, sessionDir);
+    if (typeof summary.title === "string" && summary.title.trim()) return summary;
+    return { ...summary, title };
+  }
+
+  private async readTranscriptHeader(transcriptFile: string): Promise<string | null> {
+    try {
+      const handle = await fs.open(transcriptFile, "r");
+      try {
+        const buffer = Buffer.alloc(512);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        return buffer.subarray(0, bytesRead).toString("utf-8").split(/\r?\n/)[0] ?? "";
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  private async rebuildTranscript(
+    sessionDir: string,
+    summary: Record<string, unknown>,
+  ): Promise<void> {
+    const liveFile = path.join(sessionDir, LIVE_LOG_FILE);
+    const transcriptFile = path.join(sessionDir, TRANSCRIPT_FILE);
+    try {
+      const raw = await fs.readFile(liveFile, "utf-8");
+      const transcriptSummary = this.summaryForTranscript(summary, sessionDir);
+      const markdown = buildTranscriptMarkdown(transcriptSummary, extractTranscriptTurns(raw));
+      await this.writeFileAtomic(transcriptFile, markdown);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.logger.error(`Failed to write session transcript ${transcriptFile}`, error);
+      }
+    }
+  }
+
+  /** Backfills transcript.md for sessions written before readable transcripts existed. */
+  public async ensureTranscripts(): Promise<void> {
+    const dirs = new Set<string>();
+    for (const record of this.records) {
+      if (path.basename(record.file) === LIVE_LOG_FILE) {
+        dirs.add(path.dirname(record.file));
+      }
+    }
+    for (const dir of dirs) {
+      const liveFile = path.join(dir, LIVE_LOG_FILE);
+      const summaryFile = path.join(dir, SUMMARY_FILE);
+      const transcriptFile = path.join(dir, TRANSCRIPT_FILE);
+      try {
+        const liveStat = await fs.stat(liveFile);
+        const transcriptStat = await fs.stat(transcriptFile).catch(() => null);
+        const summary = (await this.readSummary(summaryFile)) ?? {};
+        let summaryChanged = false;
+        if (summary.transcript !== TRANSCRIPT_FILE) {
+          summary.transcript = TRANSCRIPT_FILE;
+          summaryChanged = true;
+        }
+        const summaryId = typeof summary.id === "string" ? summary.id : "";
+        const knownTitle = summaryId ? this.sessionMeta.get(summaryId)?.title?.trim() ?? "" : "";
+        if (
+          knownTitle &&
+          (typeof summary.title !== "string" || !summary.title.trim())
+        ) {
+          summary.title = knownTitle;
+          summaryChanged = true;
+        }
+        const expectedHeader = `# ${this.transcriptTitle(summary, dir)}`;
+        let needsRebuild = !transcriptStat || transcriptStat.mtimeMs < liveStat.mtimeMs;
+        if (!needsRebuild) {
+          const header = await this.readTranscriptHeader(transcriptFile);
+          if (header !== expectedHeader) needsRebuild = true;
+        }
+        if (needsRebuild) {
+          const raw = await fs.readFile(liveFile, "utf-8");
+          const transcriptSummary = this.summaryForTranscript(summary, dir);
+          const markdown = buildTranscriptMarkdown(transcriptSummary, extractTranscriptTurns(raw));
+          await this.writeFileAtomic(transcriptFile, markdown);
+        }
+        if (summaryChanged) {
+          await this.writeFileAtomic(summaryFile, `${JSON.stringify(summary, null, 2)}\n`);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.logger.error(`Failed to build session transcript in ${dir}`, error);
+        }
+      }
+    }
   }
 
   private async readSummary(summaryFile: string): Promise<Record<string, unknown> | null> {

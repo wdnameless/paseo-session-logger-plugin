@@ -9,12 +9,13 @@ A community plugin for [Paseo](https://paseo.sh) that records each session into 
 Paseo Session Logger writes a local, continuously updated record of every session you enable:
 
 - One folder per session, named after the session title instead of a raw UUID.
+- `transcript.md` — the readable conversation itself: user messages and assistant replies in order, grouped by turn. Another agent can read this one file to understand the session.
 - `live.jsonl` — an append-only log with one JSON object per lifecycle event, updated while the session runs.
 - `session.json` — a readable summary with the session title, workspace, provider, folder path, event count, last event, and turn outcome.
 - A `Session log · Off / On` pill above each chat composer. Every session starts off; click the pill to enable or disable logging for that session only.
 - A global settings screen for the master switch and the shared log folder.
 
-The logs are meant to be read by people and by other agents. `agent.turn.after` entries include the turn's timeline entries (user messages, assistant messages, tool calls, and tool results), so an agent can follow the conversation from `live.jsonl` without access to Paseo's internal state.
+The logs are meant to be read by people and by other agents. `transcript.md` contains the clean conversation text (user and assistant messages), while `live.jsonl` keeps the full event stream including tool calls, reasoning, todos, and raw timeline entries. Existing session folders get a `transcript.md` backfilled on startup.
 
 ## How it works
 
@@ -45,27 +46,42 @@ Default session folders live under the shared log folder and use the session tit
 ```text
 <shared log folder>/
   ПРоаназириуй наш модуль интервью и скажи что лишнее и что он/
+    transcript.md
     live.jsonl
     session.json
   https - github.com - microsoft - FreeHand/
+    transcript.md
     live.jsonl
     session.json
 ```
 
-`live.jsonl` lines look like this:
+`transcript.md` is a Markdown document with a short session header and one section per turn, showing every non-empty `user_message` and `assistant_message` in chronological order. Example:
 
-```json
-{"at":"2026-12-23T18:29:43.903Z","type":"agent.turn.before","sessionId":"…","workspaceId":"wks_…","provider":"omp","title":"Session logger smoke test","turnId":"…"}
-{"at":"2026-12-23T18:29:45.877Z","type":"agent.turn.after","sessionId":"…","turnId":"…","outcome":{"kind":"completed"},"entries":[…]}
+```markdown
+# Привет
+
+## Turn 1
+
+**User** — 2026-12-23T19:10:52.071Z:
+
+Проанализируй собранные данные…
+
+**Assistant** — 2026-12-23T19:11:23.733Z:
+
+# Анализ рынка и ТЗ…
+
+…
 ```
 
-`session.json` is written atomically and contains the latest summary, including `id`, `title`, `directory`, `firstSeenAt`, `updatedAt`, `lastEvent`, `eventCount`, `lastTurnId`, `lastOutcome`, and `closedAt` / `archivedAt` when those events occurred.
+Technical entries such as `reasoning`, `tool_call`, `todo`, and `notification` are not copied into `transcript.md`; they stay in `live.jsonl`. `session.json` includes `"transcript": "transcript.md"` and `"liveLog": "live.jsonl"` so a reader can find both files.
+
+`live.jsonl` contains one JSON object per event: `agent.create`, `agent.turn.before`, `agent.turn.after` (with the turn's `entries` timeline), `agent.close`, and `agent.archive`. `session.json` is written atomically and stores the latest summary, including `firstSeenAt`, `updatedAt`, `lastEvent`, `eventCount`, `lastTurnId`, `lastOutcome`, `transcript`, and `closedAt` / `archivedAt` when those events occurred.
 
 ## Usage
 
 1. Open a chat in Paseo and look at the pill row above the message composer, next to `Detailed` and `Skills`.
 2. Click `Session log · Off` to turn logging on for that session. The dot turns green and the label becomes `Session log · On`.
-3. Find the folder under the shared log folder. The default on Windows is:
+3. Find the folder under the shared log folder and open `transcript.md` for the readable conversation; `live.jsonl` has the full technical event stream. The default on Windows is:
 
    ```text
    C:\Users\<you>\.paseo\plugin-data\paseo-session-logger\session-logs
@@ -116,4 +132,4 @@ npm run build
 
 Install a checkout on the daemon machine with `paseo plugin install /absolute/path/to/paseo-session-logger`, then reload after changes with `paseo plugin reload paseo-session-logger`. On Windows, invoke the bundled CLI through `Paseo.exe` with `ELECTRON_RUN_AS_NODE=1 PASEO_NODE_ENV=production` when a stale global shim is on `PATH`.
 
-The test suite covers folder naming, sanitization, collisions, title changes, legacy-folder migration, Paseo title refresh, per-session toggles, custom folders, path validation, and live-file writing. It runs with Vitest (`npm test`).
+The test suite covers transcript building/backfill, folder naming, sanitization, collisions, title changes, legacy-folder migration, Paseo title refresh, per-session toggles, custom folders, path validation, and live-file writing. It runs with Vitest (`npm test`).

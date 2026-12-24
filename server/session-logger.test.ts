@@ -176,7 +176,16 @@ describe("SessionLogger", () => {
       lastTurnId: "t1",
       lastOutcome: { kind: "completed" },
       liveLog: "live.jsonl",
+      transcript: "transcript.md",
     });
+    const transcript = await fs.readFile(
+      path.join(testLogDir, "Live session", "transcript.md"),
+      "utf-8",
+    );
+    expect(transcript).toContain("# Live session");
+    expect(transcript).toContain("**User**");
+    expect(transcript).toContain("hello live");
+    expect(transcript).not.toContain("reasoning inside");
     expect(logger.getStatus("agent-live").savedCount).toBe(1);
 
     const reloaded = new SessionLogger();
@@ -405,6 +414,75 @@ describe("SessionLogger", () => {
     } finally {
       await fs.rm(customDir, { recursive: true, force: true });
     }
+  });
+
+  it("backfills transcript.md for existing logs on activation", async () => {
+    const dir = path.join(testLogDir, "Old session");
+    await fs.mkdir(dir, { recursive: true });
+    const events = [
+      {
+        at: "2026-12-23T19:00:00.000Z",
+        type: "agent.create",
+        sessionId: "old-agent",
+        title: "Old session",
+      },
+      {
+        at: "2026-12-23T19:01:00.000Z",
+        type: "agent.turn.after",
+        sessionId: "old-agent",
+        turnId: "turn-old",
+        entries: [
+          {
+            timestamp: "2026-12-23T19:00:50.000Z",
+            seqStart: 1,
+            seqEnd: 1,
+            item: { type: "user_message", text: "Старый вопрос" },
+          },
+          {
+            timestamp: "2026-12-23T19:00:55.000Z",
+            seqStart: 2,
+            seqEnd: 2,
+            item: { type: "reasoning", text: "technical only" },
+          },
+          {
+            timestamp: "2026-12-23T19:01:00.000Z",
+            seqStart: 3,
+            seqEnd: 3,
+            item: { type: "assistant_message", text: "Старый ответ ассистента" },
+          },
+        ],
+      },
+    ];
+    await fs.writeFile(
+      path.join(dir, "live.jsonl"),
+      `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(dir, "session.json"),
+      JSON.stringify(
+        {
+          id: "old-agent",
+          title: "Old session",
+          liveLog: "live.jsonl",
+          updatedAt: "2026-12-23T19:01:00.000Z",
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    const logger = new SessionLogger();
+    await logger.activate();
+
+    const transcript = await fs.readFile(path.join(dir, "transcript.md"), "utf-8");
+    expect(transcript).toContain("# Old session");
+    expect(transcript).toContain("Старый вопрос");
+    expect(transcript).toContain("Старый ответ ассистента");
+    expect(transcript).not.toContain("technical only");
+    const summary = JSON.parse(await fs.readFile(path.join(dir, "session.json"), "utf-8"));
+    expect(summary.transcript).toBe("transcript.md");
   });
 
   it("rescans the new folder after useLogDir", async () => {
