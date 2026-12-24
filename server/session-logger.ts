@@ -67,6 +67,32 @@ function sanitizeFilePart(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
+const MAX_FOLDER_NAME_LENGTH = 100;
+
+export function fallbackSessionFolderName(sessionId: string): string {
+  const shortId = sanitizeFilePart(sessionId).slice(0, 8) || "log";
+  return `Session ${shortId}`;
+}
+
+/** Turns a session title into a readable, Windows-safe folder name. */
+export function sanitizeSessionFolderName(title: string): string {
+  let name = title
+    .normalize("NFC")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[<>:"/\\|?*]+/g, " - ")
+    .replace(/\s+/g, " ")
+    .replace(/^[-\s.]+|[-\s.]+$/g, "");
+  if (!name) return "";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)(\.|$)/i.test(name)) {
+    name = `Session ${name}`;
+  }
+  const chars = Array.from(name);
+  if (chars.length > MAX_FOLDER_NAME_LENGTH) {
+    name = chars.slice(0, MAX_FOLDER_NAME_LENGTH).join("").replace(/[-\s.]+$/g, "");
+  }
+  return name;
+}
+
 /** Keeps the newest record per session id, so legacy files and session folders both count once. */
 function dedupeRecords(records: SessionLogRecord[]): SessionLogRecord[] {
   const byId = new Map<string, SessionLogRecord>();
@@ -89,6 +115,10 @@ export class SessionLogger {
   private sessionOverrides: Record<string, SessionOverride> = {};
   private sessionMeta = new Map<string, KnownSessionMeta>();
   private writeQueues = new Map<string, Promise<void>>();
+  private folderNames = new Map<string, string>();
+  private existingFolders = new Set<string>();
+  private occupiedFolderKeys = new Map<string, string | null>();
+  private lastTitleSyncAt = 0;
 
   constructor(config: PaseoSessionLoggerConfig = {}) {
     this.logDir = config.logDir ?? defaultLogDir();
@@ -136,26 +166,86 @@ export class SessionLogger {
     return this.enabled && this.sessionOverrides[sessionId]?.enabled === true;
   }
 
-  /** Custom folder chosen for the session, or `<logDir>/<sessionId>` by default. */
+  /** Custom folder chosen for the session, or `<logDir>/<session title>` by default. */
   public getSessionLogDir(sessionId: string): string {
-    return this.sessionOverrides[sessionId]?.logDir ?? path.join(this.logDir, sanitizeFilePart(sessionId));
+    const override = this.sessionOverrides[sessionId];
+    if (override?.logDir) return override.logDir;
+    return path.join(this.logDir, this.ensureFolderName(sessionId));
   }
 
   /** Remembers session metadata even while logging for that session is off. */
   public noteSession(session: LoggedSession): void {
     const existing = this.sessionMeta.get(session.id);
+    const knownRecord = this.records.find((record) => record.id === session.id);
     const text = (key: string): string | null => {
       const value = session[key];
       return typeof value === "string" && value.length > 0 ? value : null;
     };
     this.sessionMeta.set(session.id, {
       id: session.id,
-      title: text("title") ?? existing?.title ?? null,
-      workspaceId: text("workspaceId") ?? existing?.workspaceId ?? null,
-      provider: text("provider") ?? existing?.provider ?? null,
-      cwd: text("cwd") ?? existing?.cwd ?? null,
+      title:
+        text("title") ?? existing?.title ?? (knownRecord?.title?.trim() ? knownRecord.title : null),
+      workspaceId: text("workspaceId") ?? existing?.workspaceId ?? knownRecord?.workspaceId ?? null,
+      provider: text("provider") ?? existing?.provider ?? knownRecord?.provider ?? null,
+      cwd: text("cwd") ?? existing?.cwd ?? knownRecord?.cwd ?? null,
       lastSeenAt: new Date().toISOString(),
     });
+    if (typeof session.title === "string" && session.title.trim()) {
+      this.refreshReservedFolderName(session.id);
+    }
+  }
+
+  /** Updates a known session's title without inventing sessions from unrelated agents. */
+  public applyKnownSessionTitle(sessionId: string, title: string): boolean {
+    const cleaned = title.trim();
+    if (!cleaned) return false;
+    let changed = false;
+    const meta = this.sessionMeta.get(sessionId);
+    if (meta && meta.title !== cleaned) {
+      meta.title = cleaned;
+      changed = true;
+    }
+    for (const record of this.records) {
+      if (record.id === sessionId && record.title !== cleaned) {
+        record.title = cleaned;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Paseo knows the display names for older sessions whose stored summaries
+   * predate title capture. Refresh those titles once per UI query burst and
+   * rename any legacy id-named folders to match.
+   */
+  public async syncTitlesFromPaseo(paseo: unknown): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastTitleSyncAt < 15_000) return;
+    const agents = (paseo as { agents?: { list?: (options?: unknown) => Promise<unknown> } } | null)
+      ?.agents;
+    if (!agents || typeof agents.list !== "function") return;
+    this.lastTitleSyncAt = now;
+    try {
+      const result = await agents.list({ filter: { includeArchived: true } });
+      const entries = (result as { entries?: unknown })?.entries;
+      if (!Array.isArray(entries)) return;
+      let changed = false;
+      for (const entry of entries) {
+        const agent = (entry as { agent?: unknown })?.agent;
+        if (!agent || typeof agent !== "object") continue;
+        const { id, title } = agent as { id?: unknown; title?: unknown };
+        if (typeof id === "string" && typeof title === "string" && title.trim()) {
+          changed = this.applyKnownSessionTitle(id, title) || changed;
+        }
+      }
+      if (changed) {
+        await this.migrateSessionFolders();
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.logger.info(`Could not refresh session titles from Paseo: ${detail}`);
+    }
   }
 
   public listSessions(): SessionLoggerSession[] {
@@ -173,11 +263,13 @@ export class SessionLogger {
     this.logDir = logDir;
     this.logger.info(`Log directory set to ${logDir}`);
     await this.refreshRecords();
+    await this.migrateSessionFolders();
   }
 
   async activate(): Promise<void> {
     await fs.mkdir(this.logDir, { recursive: true });
     await this.refreshRecords();
+    await this.migrateSessionFolders();
     this.logger.info(`PaseoSessionLogger activated. Logging to ${this.logDir}`);
   }
 
@@ -300,16 +392,219 @@ export class SessionLogger {
     };
   }
 
+  private folderKey(name: string): string {
+    return name.toLowerCase();
+  }
+
+  private desiredFolderName(sessionId: string): string {
+    const metaTitle = this.sessionMeta.get(sessionId)?.title?.trim() ?? "";
+    let recordTitle = "";
+    if (!metaTitle) {
+      for (const record of this.records) {
+        if (record.id === sessionId && typeof record.title === "string" && record.title.trim()) {
+          recordTitle = record.title.trim();
+          break;
+        }
+      }
+    }
+    const sanitized = sanitizeSessionFolderName(metaTitle || recordTitle);
+    return sanitized || fallbackSessionFolderName(sessionId);
+  }
+
+  private refreshReservedFolderName(sessionId: string): void {
+    const reserved = this.folderNames.get(sessionId);
+    if (!reserved || this.existingFolders.has(sessionId)) return;
+    const desired = this.desiredFolderName(sessionId);
+    if (this.folderKey(reserved) !== this.folderKey(desired)) {
+      this.releaseFolderName(sessionId);
+      this.reserveFolderName(sessionId, desired);
+    }
+  }
+
+  private reserveFolderName(sessionId: string, desired: string): string {
+    const base = desired || fallbackSessionFolderName(sessionId);
+    for (let index = 1; index < 10_000; index += 1) {
+      const candidate = index === 1 ? base : `${base} (${index})`;
+      const key = this.folderKey(candidate);
+      if (!this.occupiedFolderKeys.has(key)) {
+        this.folderNames.set(sessionId, candidate);
+        this.occupiedFolderKeys.set(key, sessionId);
+        return candidate;
+      }
+    }
+    const unique = `${base} (${Date.now()})`;
+    this.folderNames.set(sessionId, unique);
+    this.occupiedFolderKeys.set(this.folderKey(unique), sessionId);
+    return unique;
+  }
+
+  private releaseFolderName(sessionId: string): void {
+    const name = this.folderNames.get(sessionId);
+    if (!name) return;
+    const key = this.folderKey(name);
+    if (this.occupiedFolderKeys.get(key) === sessionId) {
+      this.occupiedFolderKeys.delete(key);
+    }
+    this.folderNames.delete(sessionId);
+  }
+
+  private ensureFolderName(sessionId: string): string {
+    const existing = this.folderNames.get(sessionId);
+    const desired = this.desiredFolderName(sessionId);
+    if (existing) {
+      if (!this.existingFolders.has(sessionId) && this.folderKey(existing) !== this.folderKey(desired)) {
+        this.releaseFolderName(sessionId);
+        return this.reserveFolderName(sessionId, desired);
+      }
+      return existing;
+    }
+    return this.reserveFolderName(sessionId, desired);
+  }
+
+  private async ensureSessionFolder(session: LoggedSession): Promise<string> {
+    const override = this.sessionOverrides[session.id];
+    if (override?.logDir) return override.logDir;
+    const existingName = this.folderNames.get(session.id);
+    const desired = this.desiredFolderName(session.id);
+    if (existingName && this.existingFolders.has(session.id)) {
+      if (this.folderKey(existingName) !== this.folderKey(desired)) {
+        await this.moveDefaultSessionFolder(session.id, existingName, desired);
+      }
+      return path.join(this.logDir, this.folderNames.get(session.id) ?? existingName);
+    }
+    if (existingName) {
+      if (this.folderKey(existingName) === this.folderKey(desired)) {
+        return path.join(this.logDir, existingName);
+      }
+      this.releaseFolderName(session.id);
+    }
+    const fresh = this.reserveFolderName(session.id, desired);
+    return path.join(this.logDir, fresh);
+  }
+
+  private async moveDefaultSessionFolder(
+    sessionId: string,
+    currentName: string,
+    desired: string,
+  ): Promise<boolean> {
+    const currentKey = this.folderKey(currentName);
+    const currentPath = path.join(this.logDir, currentName);
+    for (let index = 1; index < 10_000; index += 1) {
+      const targetName = index === 1 ? desired : `${desired} (${index})`;
+      const targetKey = this.folderKey(targetName);
+      if (targetKey === currentKey) return false;
+      if (this.occupiedFolderKeys.has(targetKey)) continue;
+      const targetPath = path.join(this.logDir, targetName);
+      try {
+        await fs.lstat(targetPath);
+        this.occupiedFolderKeys.set(targetKey, null);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.logger.error(`Failed to inspect session folder target ${targetPath}`, error);
+          return false;
+        }
+      }
+      try {
+        await fs.rename(currentPath, targetPath);
+      } catch (error) {
+        this.logger.error(
+          `Failed to rename session folder ${currentPath} -> ${targetPath}`,
+          error,
+        );
+        return false;
+      }
+      if (this.occupiedFolderKeys.get(currentKey) === sessionId) {
+        this.occupiedFolderKeys.delete(currentKey);
+      }
+      this.occupiedFolderKeys.set(targetKey, sessionId);
+      this.folderNames.set(sessionId, targetName);
+      await this.updateSummaryDirectory(targetPath);
+      for (const record of this.records) {
+        if (record.id === sessionId && this.folderKey(path.dirname(record.file)) === currentKey) {
+          record.file = path.join(targetPath, path.basename(record.file));
+        }
+      }
+      this.logger.info(`Renamed session ${sessionId} log folder to "${targetName}"`);
+      return true;
+    }
+    return false;
+  }
+
+  private async updateSummaryDirectory(dirPath: string, title?: string): Promise<void> {
+    const summaryFile = path.join(dirPath, SUMMARY_FILE);
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(summaryFile, "utf-8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const record = parsed as Record<string, unknown>;
+      let changed = false;
+      if (record.directory !== dirPath) {
+        record.directory = dirPath;
+        changed = true;
+      }
+      if (title && typeof title === "string" && title.trim() && record.title !== title) {
+        record.title = title;
+        changed = true;
+      }
+      if (changed) {
+        await this.writeFileAtomic(summaryFile, `${JSON.stringify(record, null, 2)}\n`);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && !(error instanceof SyntaxError)) {
+        this.logger.error(`Failed to update session summary ${summaryFile}`, error);
+      }
+    }
+  }
+
+  /** Renames legacy id-named folders to their session title; collision suffixes stay stable. */
+  public async migrateSessionFolders(): Promise<void> {
+    if (this.existingFolders.size === 0) return;
+    let changed = false;
+    const ids = [...this.existingFolders].sort((a, b) => a.localeCompare(b));
+    for (const sessionId of ids) {
+      if (this.sessionOverrides[sessionId]?.logDir) continue;
+      const metaTitle = this.sessionMeta.get(sessionId)?.title?.trim();
+      let recordTitle: string | undefined;
+      if (!metaTitle) {
+        recordTitle = this.records.find(
+          (record) => record.id === sessionId && record.title?.trim(),
+        )?.title?.trim();
+      }
+      const title = metaTitle || recordTitle;
+      if (!title) continue;
+      const desired = sanitizeSessionFolderName(title) || fallbackSessionFolderName(sessionId);
+      const current = this.folderNames.get(sessionId);
+      if (!current || this.folderKey(current) === this.folderKey(desired)) continue;
+      const moved = await this.moveDefaultSessionFolder(sessionId, current, desired);
+      if (moved) {
+        await this.updateSummaryDirectory(path.join(this.logDir, this.folderNames.get(sessionId)!), title);
+        this.updateRecordTitle(sessionId, title);
+        changed = true;
+      }
+    }
+    if (changed) await this.refreshRecords();
+  }
+
+  private updateRecordTitle(sessionId: string, title: string): void {
+    for (const record of this.records) {
+      if (record.id === sessionId) record.title = title;
+    }
+  }
+
   private async writeSessionEvent(
     session: LoggedSession,
     event: string,
     details: Record<string, unknown>,
   ): Promise<void> {
-    const sessionDir = this.getSessionLogDir(session.id);
+    const sessionDir = await this.ensureSessionFolder(session);
     const liveFile = path.join(sessionDir, LIVE_LOG_FILE);
     const summaryFile = path.join(sessionDir, SUMMARY_FILE);
     const at = new Date().toISOString();
     await fs.mkdir(sessionDir, { recursive: true });
+    if (!this.sessionOverrides[session.id]?.logDir) {
+      this.existingFolders.add(session.id);
+    }
 
     const existingSummary = await this.readSummary(summaryFile);
     const firstSeenAt =
@@ -429,12 +724,15 @@ export class SessionLogger {
   private async refreshRecords(): Promise<void> {
     const records: SessionLogRecord[] = [];
     const scannedSummaries = new Set<string>();
-    const scanFolder = async (dirPath: string) => {
+    const folderCandidates = new Map<string, { name: string; savedAt: string }>();
+    const existingFolders = new Set<string>();
+    const occupiedFolderKeys = new Map<string, string | null>();
+
+    const scanFolder = async (dirPath: string): Promise<SessionLogRecord | null> => {
       const key = path.resolve(path.join(dirPath, SUMMARY_FILE)).toLowerCase();
-      if (scannedSummaries.has(key)) return;
+      if (scannedSummaries.has(key)) return null;
       scannedSummaries.add(key);
-      const record = await this.readSessionFolder(dirPath);
-      if (record) records.push(record);
+      return this.readSessionFolder(dirPath);
     };
 
     try {
@@ -442,7 +740,16 @@ export class SessionLogger {
       for (const entry of entries) {
         const entryPath = path.join(this.logDir, entry.name);
         if (entry.isDirectory()) {
-          await scanFolder(entryPath);
+          const record = await scanFolder(entryPath);
+          occupiedFolderKeys.set(entry.name.toLowerCase(), record?.id ?? null);
+          if (record) {
+            records.push(record);
+            existingFolders.add(record.id);
+            const previous = folderCandidates.get(record.id);
+            if (!previous || record.savedAt > previous.savedAt) {
+              folderCandidates.set(record.id, { name: entry.name, savedAt: record.savedAt });
+            }
+          }
           continue;
         }
         if (!entry.isFile() || !entry.name.startsWith("session-") || !entry.name.endsWith(".json")) {
@@ -477,10 +784,17 @@ export class SessionLogger {
     }
 
     for (const override of Object.values(this.sessionOverrides)) {
-      if (override.logDir) await scanFolder(override.logDir);
+      if (!override.logDir) continue;
+      const record = await scanFolder(override.logDir);
+      if (record) records.push(record);
     }
 
     this.records = dedupeRecords(records);
+    this.folderNames = new Map(
+      [...folderCandidates].map(([sessionId, value]) => [sessionId, value.name]),
+    );
+    this.existingFolders = existingFolders;
+    this.occupiedFolderKeys = occupiedFolderKeys;
   }
 
   private async rotateLogsIfNeeded(): Promise<void> {

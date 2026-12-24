@@ -152,7 +152,7 @@ describe("SessionLogger", () => {
       ],
     });
 
-    const liveFile = path.join(testLogDir, "agent-live", "live.jsonl");
+    const liveFile = path.join(testLogDir, "Live session", "live.jsonl");
     const lines = (await fs.readFile(liveFile, "utf-8"))
       .trim()
       .split("\n")
@@ -165,7 +165,7 @@ describe("SessionLogger", () => {
     expect(lines[2].entries[0].item.text).toBe("hello live");
 
     const summary = JSON.parse(
-      await fs.readFile(path.join(testLogDir, "agent-live", "session.json"), "utf-8"),
+      await fs.readFile(path.join(testLogDir, "Live session", "session.json"), "utf-8"),
     );
     expect(summary).toMatchObject({
       id: "agent-live",
@@ -200,7 +200,10 @@ describe("SessionLogger", () => {
     await logger.activate();
 
     for (let i = 1; i <= 3; i++) {
-      await logger.recordSessionEvent({ id: `folder-${i}`, workspaceId: "ws-r" }, "agent.create");
+      await logger.recordSessionEvent(
+        { id: `folder-${i}`, workspaceId: "ws-r", title: `Folder ${i}` },
+        "agent.create",
+      );
       await new Promise((r) => setTimeout(r, 20));
     }
 
@@ -208,8 +211,109 @@ describe("SessionLogger", () => {
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name);
     expect(dirs).toHaveLength(2);
-    expect(dirs).not.toContain("folder-1");
+    expect(dirs).not.toContain("Folder 1");
+    expect(dirs).toEqual(expect.arrayContaining(["Folder 2", "Folder 3"]));
     expect(logger.getStatus().savedCount).toBe(2);
+  });
+
+  it("names folders after session titles, sanitizes unsafe characters, and suffixes collisions", async () => {
+    const logger = new SessionLogger({
+      sessions: {
+        "uuid-one": { enabled: true },
+        "uuid-two": { enabled: true },
+        "uuid-three": { enabled: true },
+      },
+    });
+    await logger.activate();
+    const title = "Привет: мир / тест?";
+    await logger.recordSessionEvent({ id: "uuid-one", title }, "agent.create");
+    await logger.recordSessionEvent({ id: "uuid-two", title }, "agent.create");
+    await logger.recordSessionEvent({ id: "uuid-three", title: "CON" }, "agent.create");
+
+    const firstDir = path.join(testLogDir, "Привет - мир - тест");
+    const secondDir = path.join(testLogDir, "Привет - мир - тест (2)");
+    expect((await fs.stat(path.join(firstDir, "live.jsonl"))).isFile()).toBe(true);
+    expect((await fs.stat(path.join(secondDir, "live.jsonl"))).isFile()).toBe(true);
+    expect((await fs.stat(path.join(testLogDir, "Session CON", "live.jsonl"))).isFile()).toBe(true);
+    expect(
+      logger.listSessions().find((session) => session.id === "uuid-two")?.logDir,
+    ).toBe(secondDir);
+    expect(await fs.stat(path.join(testLogDir, "uuid-one")).catch(() => null)).toBeNull();
+  });
+
+  it("renames existing id-named folders to the session title and follows title changes", async () => {
+    const legacyId = "legacy-uuid-0001";
+    const legacyDir = path.join(testLogDir, legacyId);
+    await fs.mkdir(legacyDir, { recursive: true });
+    await fs.writeFile(
+      path.join(legacyDir, "session.json"),
+      JSON.stringify({ id: legacyId, title: "Old title", directory: legacyDir }, null, 2),
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(legacyDir, "live.jsonl"),
+      `${JSON.stringify({ type: "agent.create", sessionId: legacyId })}\n`,
+      "utf-8",
+    );
+
+    const logger = new SessionLogger({ sessions: { [legacyId]: { enabled: true } } });
+    await logger.activate();
+
+    const migratedDir = path.join(testLogDir, "Old title");
+    expect(await fs.stat(legacyDir).catch(() => null)).toBeNull();
+    expect((await fs.stat(path.join(migratedDir, "live.jsonl"))).isFile()).toBe(true);
+    const migratedSummary = JSON.parse(
+      await fs.readFile(path.join(migratedDir, "session.json"), "utf-8"),
+    );
+    expect(migratedSummary).toMatchObject({ id: legacyId, directory: migratedDir });
+
+    await logger.recordSessionEvent(
+      { id: legacyId, title: "New title", workspaceId: "ws-1" },
+      "agent.turn.before",
+      { turnId: "t-1" },
+    );
+    const renamedDir = path.join(testLogDir, "New title");
+    expect(await fs.stat(migratedDir).catch(() => null)).toBeNull();
+    const lines = (await fs.readFile(path.join(renamedDir, "live.jsonl"), "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(lines.map((line) => line.type)).toEqual(["agent.create", "agent.turn.before"]);
+    const summary = JSON.parse(
+      await fs.readFile(path.join(renamedDir, "session.json"), "utf-8"),
+    );
+    expect(summary).toMatchObject({ id: legacyId, title: "New title", directory: renamedDir });
+  });
+
+  it("fetches missing titles from Paseo and renames folders that were stored by id", async () => {
+    const legacyId = "9f2c5e8a-legacy";
+    const legacyDir = path.join(testLogDir, legacyId);
+    await fs.mkdir(legacyDir, { recursive: true });
+    await fs.writeFile(
+      path.join(legacyDir, "session.json"),
+      JSON.stringify({ id: legacyId, title: null, directory: legacyDir }, null, 2),
+      "utf-8",
+    );
+    await fs.writeFile(path.join(legacyDir, "live.jsonl"), "{}\n", "utf-8");
+
+    const logger = new SessionLogger();
+    await logger.activate();
+    const paseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { agent: { id: legacyId, title: "Fetched: session title" } },
+            { agent: { id: "unrelated-agent", title: "Unrelated" } },
+          ],
+        }),
+      },
+    };
+    await logger.syncTitlesFromPaseo(paseo);
+
+    const renamedDir = path.join(testLogDir, "Fetched - session title");
+    expect(await fs.stat(legacyDir).catch(() => null)).toBeNull();
+    expect((await fs.stat(path.join(renamedDir, "live.jsonl"))).isFile()).toBe(true);
+    expect(logger.listSessions().some((session) => session.id === "unrelated-agent")).toBe(false);
   });
 
   it("keeps sessions off by default and routes enabled sessions to custom folders", async () => {
@@ -244,12 +348,12 @@ describe("SessionLogger", () => {
         { id: "agent-off", workspaceId: "ws-1", title: "Off", provider: "opencode" },
         "agent.create",
       );
-      expect(await fs.stat(path.join(testLogDir, "agent-off")).catch(() => null)).toBeNull();
+      expect(await fs.stat(path.join(testLogDir, "Off")).catch(() => null)).toBeNull();
 
       await logger.recordSessionEvent(agentCustom, "agent.create");
       const customLive = path.join(customDir, "live.jsonl");
       expect((await fs.stat(customLive)).isFile()).toBe(true);
-      expect(await fs.stat(path.join(testLogDir, "agent-custom")).catch(() => null)).toBeNull();
+      expect(await fs.stat(path.join(testLogDir, "Custom")).catch(() => null)).toBeNull();
       const summary = JSON.parse(await fs.readFile(path.join(customDir, "session.json"), "utf-8"));
       expect(summary).toMatchObject({ id: "agent-custom", directory: customDir, title: "Custom" });
 

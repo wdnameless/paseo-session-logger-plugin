@@ -156,8 +156,9 @@ export default function contribute(server: PluginServerContext) {
     return next;
   };
 
-  server.handle(getLoggerStatus, async ({ agentId }) => {
+  server.handle(getLoggerStatus, async ({ agentId }, context) => {
     await ready;
+    await logger.syncTitlesFromPaseo(context?.paseo);
     return buildStatus(agentId);
   });
 
@@ -197,8 +198,9 @@ export default function contribute(server: PluginServerContext) {
     return buildStatus();
   });
 
-  server.handle(getLoggerSessions, async () => {
+  server.handle(getLoggerSessions, async (_input, context) => {
     await ready;
+    await logger.syncTitlesFromPaseo(context?.paseo);
     return sessionsResponse();
   });
 

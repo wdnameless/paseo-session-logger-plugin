@@ -1,8 +1,25 @@
 {
   "name": "paseo-session-logger",
   "version": "1.0.0",
-  "description": "Logs Paseo sessions for auditing and review",
+  "description": "Save per-session live logs in folders named after each session, toggled from the composer",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wdnameless/paseo-session-logger-plugin.git"
+  },
+  "homepage": "https://github.com/wdnameless/paseo-session-logger-plugin#readme",
+  "files": [
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "assets/",
+    "OVERVIEW.md",
+    "README.md",
+    "README.ru.md",
+    "paseo-plugin.json"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",

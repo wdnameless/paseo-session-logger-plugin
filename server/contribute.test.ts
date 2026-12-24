@@ -64,7 +64,7 @@ function makeAgent(id: string, overrides: Record<string, unknown> = {}) {
     parentAgentId: null,
     provider: "opencode",
     cwd: "C:/work",
-    title: `Title ${id}`,
+    title: id,
     background: false,
     metadata: {},
     ...overrides,
@@ -166,7 +166,7 @@ describe("paseo-session-logger server entry", () => {
     );
     await hooks.get("agent.close.after")?.({ agent }, {});
 
-    const events = await readLiveEvents(hookLogDir, "agent-123");
+    const events = await readLiveEvents(hookLogDir, "Demo agent");
     expect(events.map((e: { type: string }) => e.type)).toEqual([
       "agent.create",
       "agent.turn.before",
@@ -186,7 +186,7 @@ describe("paseo-session-logger server entry", () => {
     ]);
     expect(events[3]).toMatchObject({ type: "agent.close", sessionId: "agent-123" });
 
-    const summary = await readSummary(hookLogDir, "agent-123");
+    const summary = await readSummary(hookLogDir, "Demo agent");
     expect(summary).toMatchObject({
       id: "agent-123",
       workspaceId: "ws-1",
@@ -205,7 +205,7 @@ describe("paseo-session-logger server entry", () => {
     expect(status.savedCount).toBe(1);
     expect(status.savedByWorkspace).toEqual({ "ws-1": 1 });
     expect(status.session).toMatchObject({ agentId: "agent-123", saved: true });
-    expect(status.session?.file).toBe(path.join(hookLogDir, "agent-123", "live.jsonl"));
+    expect(status.session?.file).toBe(path.join(hookLogDir, "Demo agent", "live.jsonl"));
 
     await dispose();
     expect(removed).toEqual([
@@ -231,14 +231,14 @@ describe("paseo-session-logger server entry", () => {
       {},
     );
 
-    const events = await readLiveEvents(hookLogDir, "agent-456");
+    const events = await readLiveEvents(hookLogDir, "Session agent-45");
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       type: "agent.archive",
       sessionId: "agent-456",
       archivedAt: "2026-12-19T00:00:00.000Z",
     });
-    const summary = await readSummary(hookLogDir, "agent-456");
+    const summary = await readSummary(hookLogDir, "Session agent-45");
     expect(summary.archivedAt).toBe("2026-12-19T00:00:00.000Z");
     expect(summary.eventCount).toBe(1);
     await dispose();
